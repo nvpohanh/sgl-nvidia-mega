@@ -79,7 +79,11 @@ class KdaCommit:
         batch: ScheduleBatch,
         seq_lens_pre_verify: torch.Tensor,
         commit_lens: torch.Tensor,
+        base_lens: torch.Tensor,
+        new_lens: torch.Tensor,
     ) -> bool:
+        """The commit launch, which also writes ``new_lens`` = ``base_lens`` +
+        ``commit_lens`` (int64; the round's committed lengths)."""
         if self._megakernel_kda is None:
             return False
         bs = int(commit_lens.shape[0])
@@ -92,12 +96,38 @@ class KdaCommit:
             **kwargs,
             commit_lens=commit_lens.to(torch.int32),
             prefix_lens=seq_lens_pre_verify.to(torch.int64),
+            base_lens=base_lens,
+            new_lens=new_lens,
         )
         if not used:
             # The switch is fixed at build: skip these copies from now on.
             self._megakernel_kda = None
         self._kda_confirmed = used
         return used
+
+    def prewarm(self, bs: int, *, tree_page: int) -> bool:
+        """At start-up: the commit kernel's compile and one launch for ``bs`` requests
+        that writes nothing (every slot padded, -1, and every commit length 0), so the
+        first round of a request does not compile it. ``tree_page`` is the page the
+        rounds' radix tree allocates on (it keys the compile through the track
+        interval). False where the megakernel does not commit here."""
+        if self._megakernel_kda is None:
+            return False
+        state = self._kda_state()
+        if state is None:
+            return False
+        padded = torch.full((bs,), -1, dtype=torch.int32, device=self.device)
+        zeros = torch.zeros(bs, dtype=torch.int64, device=self.device)
+        return self._megakernel_kda.kda_commit(
+            **self._kda_state_tensors(state[1]),
+            slots=padded,
+            track_slots=padded.to(torch.int64),
+            track_interval=mamba_track_grid(tree_page),
+            commit_lens=torch.zeros(bs, dtype=torch.int32, device=self.device),
+            prefix_lens=zeros,
+            base_lens=zeros,
+            new_lens=torch.empty_like(zeros),
+        )
 
     def _kda_commit_kwargs(self, *, batch: ScheduleBatch, bs: int) -> Optional[dict]:
         state = self._kda_state()
@@ -107,11 +137,21 @@ class KdaCommit:
         state_slots = linear.forward_state_slots(bs, batch.mamba_track_indices)
         # The slots are read before the kernel's griddepcontrol.wait: the forward's
         # metadata wrote them before the verify, not the launch right before this one.
+        # The track slots stay in the forward's int64 (no conversion launch).
         track = (
             self._kda_commit_inputs(bs)
             if state_slots.track is None
-            else state_slots.track.to(torch.int32)
+            else state_slots.track.to(torch.int64)
         )
+        return dict(
+            **self._kda_state_tensors(spec_state),
+            slots=state_slots.working.to(torch.int32),
+            track_slots=track,
+            track_interval=mamba_track_grid(batch.tree_cache.page_size),
+        )
+
+    @staticmethod
+    def _kda_state_tensors(spec_state) -> dict:
         return dict(
             temporal=spec_state.temporal,
             rawk=spec_state.replayssm_rawk,
@@ -120,9 +160,6 @@ class KdaCommit:
             beta=spec_state.replayssm_beta,
             conv=spec_state.conv[0],
             window=spec_state.intermediate_conv_window[0],
-            slots=state_slots.working.to(torch.int32),
-            track_slots=track,
-            track_interval=mamba_track_grid(batch.tree_cache.page_size),
         )
 
     def _kda_state(self):
@@ -148,9 +185,10 @@ class KdaCommit:
         return linear, spec_state
 
     def _kda_commit_inputs(self, bs: int) -> torch.Tensor:
-        """The track slots of a batch without checkpoints: -1, filled once per size."""
+        """The track slots of a batch without checkpoints: -1 (int64), filled once per
+        size."""
         if self._kda_commit_buffers is None or self._kda_commit_buffers.numel() < bs:
             self._kda_commit_buffers = torch.full(
-                (bs,), -1, dtype=torch.int32, device=self.device
+                (bs,), -1, dtype=torch.int64, device=self.device
             )
         return self._kda_commit_buffers[:bs]
