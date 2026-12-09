@@ -2,7 +2,7 @@
 
 | GPU | Tensor parallel | Coverage |
 | --- | --- | --- |
-| GB300 (SM103); 148-SM B300 (SM103) and B200/GB200 (SM100) with `sm148` | 16 (one NVLink domain); 8 | DFlash target verify steps of 8 rows a request (7 drafted tokens and the anchor) at 1 to 8 requests and of 5 rows a request at 1 to 12 requests (the 64-row envelope), without DCP or with DCP equal to TP, also as the decode role of a PD-disaggregated deployment; the DFlash2 draft decoder layers at one request; the DFlash2 Domino (corrector) draft's decoder layers at TP8 or TP16, any DFlash block size, one to eight requests. Served and measured end to end at TP16, one request; on GB200 (TP16 over four trays, `sm148`) served and measured end to end at one to four requests |
+| GB300 (SM103); 148-SM B300 (SM103) and B200/GB200 (SM100) with `sm148` | 16 (one NVLink domain); 8 | DFlash target verify steps of 8 rows a request (7 drafted tokens and the anchor) at 1 to 8 requests, of 6 rows a request at 1 to 10 requests and of 5 rows a request at 1 to 12 requests (the 64-row envelope), without DCP or with DCP equal to TP, also as the decode role of a PD-disaggregated deployment; the DFlash2 draft decoder layers at one request; the DFlash2 Domino (corrector) draft's decoder layers at TP8 or TP16, any DFlash block size, one to eight requests. Served and measured end to end at TP16, one request; on GB200 (TP16 over four trays, `sm148`) served and measured end to end at one to four requests |
 
 The Kimi K3.1 megakernel (`sgl_nvidia_mega/kimi_k31`) runs the DFlash target verify
 step and the DFlash2 draft's decoder layers. It needs an SGLang with the Kimi K3.1
@@ -10,6 +10,11 @@ host bindings (sgl-project/sglang#48414); on an older SGLang its spec refuses ev
 configuration with that reason. It builds on its own
 copy of the Kimi K3 base (`kimi_k31/k3` and its kernels in `kimi_k31/sm103/k3`), so
 `sgl_nvidia_mega/kimi_k3` and the Kimi K3 path are unchanged.
+
+[kimi_k31_optimizations.md](kimi_k31_optimizations.md) describes each optimization of the
+TP8/DCP8 and TP16/DCP16 DFlash round one by one: what it does and why it helps, its
+constraints, where else it applies (other row counts, parallel layouts, concurrencies and
+models), its measured gain, its alternatives and whether it is the best approach.
 
 The verify needs SGLang's KDA ReplaySSM spec rings (`--enable-linear-replayssm-spec`).
 Their raw k / v records are stored in the dtype SGLang's pool declares for them, BF16
@@ -37,8 +42,8 @@ owners; elsewhere the trtllm-gen core runs, its KV split sized from the rank's s
 of the top-k (`dsa/mla.py` `cp_split_window`: ceil(2048 / DCP) keys, one CTA pair a
 row at DCP8). The choice is logged once per width.
 
-The verify serves up to 64 rows: 1 to 8 requests at 8 rows a request, 1 to 12 at 5 rows
-(`verify_contract.served_request_batches`); every row-sized buffer and tactic table is
+The verify serves up to 64 rows: 1 to 8 requests at 8 rows a request, 1 to 10 at 6 rows,
+1 to 12 at 5 rows (`verify_contract.served_request_batches`); every row-sized buffer and tactic table is
 built for 64 rows. A captured verify size outside that is captured with SGLang's own
 forward, and an SGLang that replays such a graph (instead of running the verify eagerly)
 serves those rounds at its stock step; the DFlash runtime still runs the round.
