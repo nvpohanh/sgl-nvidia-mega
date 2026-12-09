@@ -1,4 +1,4 @@
-### <ID>. <Plain-English title>
+#### <ID>. <Plain-English title>
 
 | | |
 | --- | --- |
@@ -9,6 +9,9 @@
 | Served shapes | <rows, requests, block sizes, TP/DCP/EP, GPU> |
 | Depends on | <other entry IDs, upstream PRs> or none |
 | Trace | <campaign group id and labels>; original commits `<sha10>`, ... |
+
+<!-- A later PR that changes or replaces this technique adds a last row to the table above:
+     | Changed by | <new ID> (#<N>): <what changed> |  (do not copy this comment) -->
 
 **What it does.** <2-4 sentences>
 

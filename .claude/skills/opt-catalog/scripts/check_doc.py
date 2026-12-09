@@ -3,10 +3,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 """Check a per-optimization catalog doc before it is committed.
 
+The doc has one top-level section per PR ("## #<N>: <title>"); entries are "#### <ID>. <title>".
+
 Checks:
-- every entry (### <ID>. <title>) has the metadata table rows and all answer sections;
+- every entry has the metadata table rows and all answer sections;
+- every entry sits in a PR's section, and its summary row names that PR;
 - the summary table lists exactly the entry IDs, and vice versa;
-- every backticked repo path in the doc exists in the given git tree (or worktree);
+- every "Changed by" row names an existing entry;
+- every backticked repo path exists in the given git tree; with --pr, only that PR's section is checked
+  (earlier sections describe the code as their PR merged it, and their paths may have moved since);
 - no local paths, internal task-id hashes, or @mentions leak into the doc;
 - warns about very short or very long entries, switch names not found in the tree (--env-prefix),
   campaign labels outside table rows (--label-re), and "us" / "+-" spellings.
@@ -14,7 +19,7 @@ Checks:
 Exit status 1 when an error is found. Warnings do not fail.
 
 Example:
-  check_doc.py docs/models/kimi_k31_optimizations.md --repo . --rev HEAD \
+  check_doc.py docs/models/kimi_k31_optimizations.md --repo . --rev HEAD --pr 141 \
       --env-prefix SGLANG_NVIDIA_MEGAKERNEL_ --label-re '\bv[0-9.]+mk|\btier A\b|\bR[0-9]+-[A-Z]\b'
 """
 
@@ -49,7 +54,12 @@ APPLICABILITY = {
     "other models": ["other model"],
     "how to generalize": ["to generalize"],
 }
-ENTRY_RE = re.compile(r"^### ([A-Z]+-?\d+)\. (.+)$", re.M)
+ENTRY_RE = re.compile(r"^#{3,4} ([A-Z]+-?\d+)\. (.+)$", re.M)
+PR_RE = re.compile(r"^## #(\d+): ", re.M)
+# Summary rows start with "| ID |" or "| [ID](#anchor) |", then the PR: "| #N |" or "| [#N](#anchor) |".
+SUMMARY_RE = re.compile(
+    r"^\| \[?([A-Z]+-?\d+)(?:\]\(#[^)]*\))? \|(?: \[?#(\d+)(?:\]\(#[^)]*\))? \|)?", re.M
+)
 PATH_RE = re.compile(
     r"`((?:sgl_nvidia_mega|benchmark|python|test|docs|csrc|include|src)/[A-Za-z0-9_./*-]+)`"
 )
@@ -99,13 +109,18 @@ def main():
         "--label-re",
         help=r"regex of campaign labels allowed only in table rows, e.g. '\bv[0-9.]+mk'",
     )
+    p.add_argument(
+        "--pr",
+        type=int,
+        help="check code paths and switch names only in this PR's section",
+    )
     a = p.parse_args()
     text = open(a.doc).read()
     errors, warnings = [], []
 
     entries = list(ENTRY_RE.finditer(text))
     if not entries:
-        errors.append("no entries found (expected headings like '### KDA-1. Title')")
+        errors.append("no entries found (expected headings like '#### KDA1. Title')")
     ids = [m.group(1) for m in entries]
     dup = {i for i in ids if ids.count(i) > 1}
     if dup:
@@ -113,7 +128,7 @@ def main():
 
     for i, m in enumerate(entries):
         end = entries[i + 1].start() if i + 1 < len(entries) else len(text)
-        nxt = re.search(r"^## ", text[m.end() : end], re.M)
+        nxt = re.search(r"^#{1,4} ", text[m.end() : end], re.M)
         body = text[m.start() : m.end() + nxt.start()] if nxt else text[m.start() : end]
         for row in TABLE_ROWS:
             if f"| {row} |" not in body:
@@ -132,10 +147,45 @@ def main():
         if words > a.max_words:
             warnings.append(f"{m.group(1)}: {words} words (long)")
 
-    # Summary rows start with "| ID |" or "| [ID](#anchor) |".
-    summary_ids = set(
-        re.findall(r"^\| \[?([A-Z]+-?\d+)(?:\]\(#[^)]*\))? \|", text, re.M)
-    )
+    # Each entry belongs to the PR whose "## #<N>:" heading precedes it.
+    prs = list(PR_RE.finditer(text))
+    entry_pr = {}
+    for m in entries:
+        before = [p for p in prs if p.start() < m.start()]
+        if before:
+            entry_pr[m.group(1)] = int(before[-1].group(1))
+        elif prs:
+            errors.append(f"{m.group(1)}: entry is not inside a '## #<N>:' PR section")
+    if not prs:
+        warnings.append("no '## #<N>: <title>' PR sections")
+
+    # The summary table is the one under "## Summary" (the applicability matrices also start rows with IDs).
+    sm = re.search(r"^## Summary\n", text, re.M)
+    if sm:
+        nxt = re.search(r"^## ", text[sm.end() :], re.M)
+        summary_text = (
+            text[sm.end() : sm.end() + nxt.start()] if nxt else text[sm.end() :]
+        )
+    else:
+        errors.append("no '## Summary' section")
+        summary_text = ""
+    summary = SUMMARY_RE.findall(summary_text)
+    summary_ids = {i for i, _ in summary}
+    for eid, pr in summary:
+        if eid in entry_pr and pr and int(pr) != entry_pr[eid]:
+            errors.append(
+                f"{eid}: summary row says #{pr}, entry is in #{entry_pr[eid]}'s section"
+            )
+        if prs and not pr:
+            errors.append(f"{eid}: summary row has no PR column")
+
+    for m in re.finditer(r"^\| Changed by \| (.*) \|$", text, re.M):
+        named = re.findall(r"\b([A-Z]+\d+)\b", m.group(1))
+        line = text.count("\n", 0, m.start()) + 1
+        if not named or not set(named) <= set(ids):
+            errors.append(
+                f"line {line}: 'Changed by' must name existing entries: {m.group(1)!r}"
+            )
     missing = set(ids) - summary_ids
     extra = summary_ids - set(ids)
     if extra:
@@ -143,11 +193,25 @@ def main():
     if missing:
         errors.append(f"entries missing from the summary table: {sorted(missing)}")
 
+    # With --pr, code paths and switch names are checked in that PR's section only.
+    scope = text
+    if a.pr is not None:
+        own = [p for p in prs if int(p.group(1)) == a.pr]
+        if not own:
+            errors.append(f"no '## #{a.pr}:' section")
+        else:
+            nxt = re.search(r"^## ", text[own[0].end() :], re.M)
+            scope = (
+                text[own[0].start() : own[0].end() + nxt.start()]
+                if nxt
+                else text[own[0].start() :]
+            )
+
     paths = tree_paths(a.repo, a.rev)
     if paths is not None:
         top = {p.split("/")[0] for p in paths}
         other = set()
-        for path in sorted(set(PATH_RE.findall(text))):
+        for path in sorted(set(PATH_RE.findall(scope))):
             if path.split("/")[0] not in top:
                 other.add(
                     path
@@ -167,7 +231,7 @@ def main():
     if a.repo:
         for prefix in a.env_prefix:
             for name in sorted(
-                set(re.findall(rf"\b{re.escape(prefix)}[A-Z0-9_]+", text))
+                set(re.findall(rf"\b{re.escape(prefix)}[A-Z0-9_]+", scope))
             ):
                 # Search code only: once the doc is committed, the tree also holds the doc itself.
                 hit = subprocess.run(

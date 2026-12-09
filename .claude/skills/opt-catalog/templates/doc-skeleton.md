@@ -1,19 +1,32 @@
-# <Model>: optimizations in <PR / stack>, one by one
+# <Model> megakernel optimizations, one by one
 
-<!-- The doc lives next to the model page (e.g. docs/models/<model>_optimizations.md) and the model page links
-to it. Sections in this order. -->
+<!-- The front matter of a new doc, docs/models/<model>_optimizations.md, linked from the model page. Write it
+once, when the first PR's section is written; later PRs append a section (templates/pr-section.md) and touch
+the front matter only to list their section and to add a prefix or glossary term. -->
 
-<2-4 sentences: what the stack serves (model, hardware, parallel layouts, concurrency range), the end-to-end
-result in one line with its setup, and what this doc is for: picking optimizations to reuse elsewhere.>
+<2-3 sentences: what the doc covers (the model's megakernel, technique by technique) and what it is for:
+picking optimizations to reuse at other problem sizes, parallel configs, concurrencies or models.>
+
+Each pull request that adds or changes <model> optimizations has its own top-level section, in the order the
+PRs merge. [Adding a PR's optimizations](#adding-a-prs-optimizations) says how a later PR adds its section.
+The sections so far:
+- [#<N>: <title>](#<anchor>): <entry count> entries for <what it serves>.
+
+Start with the [summary](#summary), then a section's "Picking optimizations to reuse".
 
 ## How to read this doc
 
-- One entry per reusable technique, grouped by the phase it speeds up. Each entry answers the same questions:
-  what it does, why it helps, constraints and drawbacks, applicability, measured gain, alternatives, and
-  whether the approach is the best one.
-- Measurement provenance: <builds, hardware, workload, forced acceptance or not, alone vs combined>.
+- Sections: a PR's section starts with its scope, results and measurement setup, then reuse guidance,
+  dependencies, the entries by phase, tried-and-dropped work and sources.
+- Entries: one per reusable technique, each answering the same questions (what it does, why it helps,
+  constraints and drawbacks, applicability, measured gain, alternatives, whether it is the best approach).
+- IDs: one prefix per phase, unique across the doc; a later PR continues the numbers.
+- Entries describe the code as their PR merged it; a later change is a new entry plus a "Changed by" row on
+  the earlier one.
+- What a gain covers (alone vs combined; gains from different builds do not add up).
 - Numerics classes: bitwise; reduction order only; changes arithmetic (with the equivalence test).
-- Development switches named in entries are A/B switches slated for removal; the default is what ships.
+- Development switches named in entries are A/B switches slated for removal; the Default row is what ships.
+- The Trace row: the original commits and their development labels; each section says where they are.
 
 ## Glossary
 
@@ -21,37 +34,18 @@ result in one line with its setup, and what this doc is for: picking optimizatio
 
 ## Summary
 
+One row per entry, in section order. The PR column links to the PR's section.
+
 <!-- summary-table -->
-<!-- assemble_doc.py replaces the marker above with the table built from the sections' summary blocks:
-| ID | Optimization | Phase | Default | Measured gain | Beyond <model> | Numerics |, one row per entry,
-linked to its heading. -->
+<!-- assemble_doc.py replaces the marker above with
+| ID | PR | Optimization | Phase | Default | Measured gain | Beyond <model> | Numerics |, one row per entry,
+linked to its heading. Later PRs append rows (assemble_doc.py --append-to). -->
 
-## Picking optimizations to reuse
+## Adding a PR's optimizations
 
-<Applicability matrix: rows = entries (or groups), columns = other row counts / batch, other TP/DCP/EP,
-other concurrency, other GPU arch, other models; cells yes / with work / no. Then short guidance:
-which entries are generic building blocks (communication patterns, launch fusion, overlap, prefetch),
-which are tied to this model's shape, and which depend on each other.>
+<The rules for a later PR: append a "## #<N>: <title>" section with the same parts; continue the ID numbers;
+append summary rows; for a changed technique, a new entry plus a "Changed by" row and "(changed by <ID>)" on
+the earlier entry's summary row; state the scope; check with check_doc.py --pr <N>. Copy them from
+docs/models/kimi_k31_optimizations.md.>
 
-## Dependencies between entries
-
-<bullet list or small graph: X needs Y; X and Y conflict; X only matters when Y is on>
-
-## <Phase 1>
-
-<!-- include: sections/<cluster1>.md -->
-
-## <Phase 2>
-
-<!-- include: sections/<cluster2>.md -->
-
-...
-
-## Tried and not adopted
-
-<techniques present in the code but off by default, or measured and dropped, with the reason>
-
-## Sources
-
-<where the evidence lives, in terms a reader outside the team can follow: PRs, linked issues, published
-results; no local paths>
+<!-- The first PR's section (templates/pr-section.md) follows. -->

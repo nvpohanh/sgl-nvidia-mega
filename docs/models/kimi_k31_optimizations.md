@@ -1,59 +1,58 @@
-# Kimi K3.1 megakernel: the mid-curve optimizations, one by one
+# Kimi K3.1 megakernel optimizations, one by one
 
-This doc describes, one technique at a time, the optimizations that sgl-project/sgl-nvidia-mega#141 adds to
-the Kimi K3.1 megakernel (`sgl_nvidia_mega/kimi_k31`). The stack runs the DFlash2 "Domino" speculative decode
-of Kimi-K3.1-Pro FP4 on GB300 at TP8/DCP8 and TP16/DCP16, with 1 to 12 requests on a decode worker. That
-is the middle of the AgentX curve: 16 to 104 concurrent users at 200 to 465 tok/s/user. The
-[model page](kimi_k31.md) says what is served; this doc says how, and why.
+This doc describes the optimizations of the Kimi K3.1 megakernel (`sgl_nvidia_mega/kimi_k31`) one technique
+at a time. The [model page](kimi_k31.md) says what is served; this doc says how, and why. It is written for
+reuse: each entry says what ties it to K3.1's shapes and what it would take to carry it to other problem
+sizes, parallel configs, concurrencies or models.
 
-End to end, Dynamo + SGLang prefill/decode disaggregation with this stack as the decode (the v16 build)
-reached the following, at P90 tok/s/user and total tok/s per GPU, on GB300 NVL72 with 5 drafted tokens and
-synthetic acceptance (see [How to read this doc](#how-to-read-this-doc)):
-- 334.9 tok/s/user and 6,675 tok/s/GPU at 44 users (1 prefill + 5 decode workers, 48 GPUs);
-- 310.1 and 7,899 at 64 users (1P7D, 64 GPUs);
-- 210.8 and 12,889 at 96 users (1P5D, 48 GPUs).
+Each pull request that adds or changes K3.1 optimizations has its own top-level section, in the order the
+PRs merge. [Adding a PR's optimizations](#adding-a-prs-optimizations) says how a later PR adds its section.
+The sections so far:
+- [#141: The mid-curve DFlash stack](#141-the-mid-curve-dflash-stack): 52 entries for the DFlash2 "Domino"
+  speculative decode at TP8/DCP8 and TP16/DCP16, with 1 to 12 requests on a decode worker.
 
-The doc is written for reuse. Each entry says what ties it to K3.1's shapes and what it would take to carry
-it to other problem sizes, parallel configs, concurrencies or models. Start with the [summary](#summary)
-and [Picking optimizations to reuse](#picking-optimizations-to-reuse).
+K3.1 PRs merged before #141 have no section yet; they can be added the same way.
+
+Start with the [summary](#summary), then a section's "Picking optimizations to reuse".
 
 ## How to read this doc
 
-- **One entry per reusable technique,** grouped by the phase of the decode round it speeds up. The ID
-  prefix names the group: RND (the round), DRF (the Domino draft), IDX (the DSA indexer and MLA
-  projections), DCP (sparse attention under DCP), KDA (KDA layers and commit), MOE (MoE). Every entry has
-  the same parts:
+- **Sections.** A PR's section starts with its scope, its end-to-end results and how its numbers were
+  measured. Then come:
+  - picking its optimizations to reuse: building blocks, an applicability matrix and where to start;
+  - the dependencies between its entries and on SGLang PRs;
+  - its entries, grouped by the phase of the decode round they speed up;
+  - what it tried and did not adopt, and its sources.
+- **Entries.** One entry per reusable technique. Every entry has the same parts:
   - a metadata table: phase, code, default, numerics, served shapes, dependencies, trace;
   - what it does; why it helps; constraints and drawbacks;
   - applicability: problem sizes, parallel configs, concurrency, other models, and what to change to
     generalize it;
   - measured gain; alternatives with pros and cons; and whether the approach is the best one.
-- **Where the numbers come from.**
-  - **Setup.** Measured on GB300 NVL72 with Kimi-K3.1-Pro FP4, served by Dynamo + SGLang with the megakernel
-    decode, during the campaign that built the stack.
-  - **Builds.** The campaign's own builds of the stack (v12 to v16), from before #141 was ported to mega
-    `main` and megakernel API v4. The port has not been re-measured.
-  - **Step-time A/Bs** alternate the two builds on the same node (ABBA), usually with forced acceptance
-    (SGLang's `SGLANG_SIMULATE_ACC_LEN`: an average accept length of 4.014 with 7 drafted tokens and 3.681
-    with 5), so both builds run the same rounds.
+- **IDs.** The prefix names the phase: RND (the DFlash round), DRF (the Domino draft), IDX (the DSA indexer
+  and MLA projections), DCP (sparse attention under DCP), KDA (KDA layers and commit), MOE (MoE). IDs are
+  unique across the doc. A later PR continues the numbers (the next MoE entry is MOE7) and may add a prefix
+  for a new phase.
+- **Entries describe the code as their PR merged it.** Code paths, defaults and numbers are those of that
+  PR. When a later PR changes or replaces a technique, it describes the change in its own entry, and the
+  earlier entry gets a "Changed by" row that points to it.
+- **What a gain covers.**
+  - A gain is for that change against its parent build unless the entry says "combined".
+  - Gains measured at different points of a stack do not add up. Gains from different PRs were measured
+    on different builds.
   - **ms/step** is the decode step: one round of draft, verify, accept and commit for the whole batch.
-  - **What a gain covers.** A gain is for that change against its parent build unless the entry says
-    "combined". Gains measured at different points of the stack do not add up.
 - **Numerics classes.**
   - *Bitwise:* the same bits as the path it replaces.
   - *Reduction order only:* the same math with a different floating-point summation order, so results
     match within tolerance.
   - *Changes arithmetic:* for example, the sampled accept, which keeps the output distribution but not the
     same random draws.
-  - Every end-to-end point passed the campaign's GSM8K gate (0.978 to 0.982 against a 0.9 threshold).
 - **Switches.** `SGLANG_NVIDIA_MEGAKERNEL_*` names in entries are development A/B switches. Per `AGENTS.md`,
   they become constants or per-shape decisions before merge. The Default row says what ships.
 - **Outside the served shapes,** every path falls back to SGLang's own kernels and logs the reason once.
-- **The Trace row** names the campaign group of the original commits ("M01" to "M37", or "S" items for
-  code that started in SGLang) and those commits.
-  - The commits are on the `k31pro-agentx/consolidated` branch of sgl-nvidia-mega, or of sglang for the
-    commits marked "SGLang".
-  - `git show <sha>` prints the design note in the commit message.
+- **The Trace row** names the original commits behind an entry and the labels they carried during
+  development. Each section says where those commits are. `git show <sha>` prints the design note in the
+  commit message.
 
 ## Glossary
 
@@ -96,62 +95,114 @@ and [Picking optimizations to reuse](#picking-optimizations-to-reuse).
 
 ## Summary
 
-| ID | Optimization | Phase | Default | Measured gain | Beyond K3.1 | Numerics |
-| --- | --- | --- | --- | --- | --- | --- |
-| [RND1](#rnd1-compose-the-dflash-round-from-sglangs-bound-phases-including-a-transformer-corrector-draft) | Compose the DFlash round from SGLang's bound phases (corrector drafts included) | DFlash round: orchestration | on | -0.09..-0.39 ms at 1-8 requests, ~103k ctx, 7 drafted tokens (alone) | partly | bitwise |
-| [RND2](#rnd2-run-the-round-over-sglangs-rank-local-draft-window-ring) | Run the round over the rank-local draft window ring | DFlash round: block prep / aux under DCP | on | -0.04..-0.30 ms (combined with SGLang's ring) | partly | reduction order only |
-| [RND3](#rnd3-gather-the-input-embedding-from-the-owner-rank-instead-of-all-reducing-it) | Gather the input embedding from the owner rank, no all-reduce | target verify / DFlash round: embedding | on | lookup 6.2 vs 38-41 µs; embed stage -3..-6 µs | yes | bitwise |
-| [RND4](#rnd4-prepare-the-draft-block-in-one-launch) | Prepare the draft block in one launch | DFlash round: block prep | on | round prep -8 µs at 1 request; step within noise (combined) | partly | bitwise |
-| [RND5](#rnd5-stage-the-correctors-sampling-parameters-only-when-they-change) | Stage corrector sampling params only when they change | Domino draft: sampling setup | on | not measured alone (4 eager ops per round) | yes | bitwise |
-| [RND6](#rnd6-plan-the-draft-and-verify-metadata-on-a-highest-priority-stream-beside-the-draft-graph) | Plan draft and verify metadata on a highest-priority stream | DFlash round: metadata | on | -0.06..-0.34 ms alone; -0.10..-0.41 ms with RND9 | yes | bitwise |
-| [RND7](#rnd7-run-the-top-p-sampled-accept-with-block-verification-in-one-launch) | One-launch top-p sampled accept with block verification | DFlash round: accept | on | -0.16..-0.54 ms p50; kernel 41-83 vs 184-341 µs | yes | changes arithmetic (distribution-equivalent) |
-| [RND8](#rnd8-decide-the-accept-identically-on-every-rank-with-16-cta-clusters-and-the-commit-in-the-same-launch) | Rank-invariant 16-CTA accept, no broadcast, commit in the launch | DFlash round: accept | on | kernel -8 µs; round build -0.05/-0.10 ms at 1 request (combined) | yes | bitwise |
-| [RND9](#rnd9-split-the-aux-append-project-beside-the-accept-store-after-it) | Split the aux append around the accept | DFlash round: aux append | on | -0.02..-0.19 ms alone (+0.10 ms at 8 requests, 4 drafted tokens); -0.10..-0.41 ms with RND6 | partly | bitwise |
-| [RND10](#rnd10-store-the-committed-aux-rows-with-one-kernel) | Store committed aux rows with one kernel | DFlash round: aux store | on | -0.08..-0.33 ms; 96 ops to one 3 µs kernel | partly | bitwise |
-| [RND11](#rnd11-choose-the-aux-launch-points-store-right-after-the-accept-projection-after-the-sampling-kernel) | Aux launch points: early store, projection after the sampling kernel | DFlash round: aux scheduling | on | ~0 (within noise) | partly | bitwise |
-| [RND12](#rnd12-pre-warm-one-sampled-round-per-batch-size-at-start-up) | Pre-warm one sampled round per batch size at start-up | DFlash round: start-up | on (needs SGLang caller) | first sampled request 4.2-4.6 s to 0.84 s | yes | n/a |
-| [DRF1](#drf1-run-the-domino-drafts-decoder-layers-as-one-megakernel-chain) | Domino draft layers on the megakernel chain | Domino draft: decoder layers | on | step -0.13..-0.30 ms at 1-8 req (with DRF5); 40 rows -0.44..-0.62 ms vs SGLang layers | partly | changes arithmetic (distribution-equivalent; draft within rel 2^-5) |
-| [DRF2](#drf2-size-the-draft-hops-mailboxes-to-the-rows-served-with-one-parity) | Hop mailboxes sized to served rows, one parity | Domino draft: decoder layers | on | 147 -> 46 MB per rank; KV pool +0.31 % | yes | bitwise |
-| [DRF3](#drf3-fold-the-convs-prepare-side-into-the-conv-projections-split-k-epilogue) | Conv prepare folded into the conv projection epilogue | Domino draft: decoder layers | on | -9..-16 µs per round at <= 12 rows (microbench) | partly | bitwise |
-| [DRF4](#drf4-write-the-drafts-window-core-into-the-chains-latent-in-place) | Window core written into the chain's latent in place | Domino draft: attention core | on | -21..-23 µs per draft round | yes | bitwise |
-| [DRF5](#drf5-run-the-whole-draft-as-one-cuda-graph-with-the-correctors-side-work-on-forked-streams) | One draft graph, corrector side work on forked streams | Domino draft: graph structure | on | head 152 -> 98 µs at 1 req (with DRF1) | yes | bitwise |
-| [DRF6](#drf6-build-the-correctors-candidate-pool-from-per-rank-top-k-and-one-nvlink-multicast-all-gather) | Candidate pool via per-rank top-K and one multicast all-gather | Domino draft: corrector head | on | head 147 -> 88 µs (1 req), ~260 -> 88 µs (2-8); with DRF9 step -0.28..-0.57 ms | yes | bitwise except boundary ties |
-| [DRF7](#drf7-run-the-pool-heads-lm_head-gemm-as-a-read-once-split-k-gemm) | Pool head lm_head GEMM as read-once split-K | Domino draft: corrector head | on | 57 vs 69 µs at 5-8 rows; head -7..-11 µs | yes | reduction order only |
-| [DRF8](#drf8-build-the-candidate-pool-in-one-launch-select-multicast-exchange-select) | Candidate pool select, exchange and select in one launch | Domino draft: corrector head | on | head -12..-22 µs in engine | yes | bitwise |
-| [DRF9](#drf9-run-the-whole-blocks-corrector-rollout-in-one-cluster-launch) | Whole-block corrector rollout in one cluster launch | Domino draft: corrector rollout | on | rollout 407 -> 235 µs (4 drafted), 664 -> 379 µs (7) | partly | reduction order only |
-| [DRF10](#drf10-hide-the-8-cta-rollouts-phase-latency-and-compute-each-ctas-cross-query-locally) | Latency-hidden 8-CTA rollout, local cross query | Domino draft: corrector rollout | on | kernel -22..-25 % (bitwise) | yes | bitwise |
-| [DRF11](#drf11-run-the-rollout-on-one-16-cta-cluster-per-request-with-weights-streamed-through-a-shared-memory-ring) | 16-CTA rollout with a TMA weight ring and mbarrier exchanges | Domino draft: corrector rollout | on | kernel -57..-107 µs per round; -0.07 ms per step at 3-6 req | partly | reduction order only |
-| [DRF12](#drf12-trim-the-16-cta-rollouts-per-slot-and-slot-0-latency) | 16-CTA rollout: one exchange fewer, slot 0 without stalls | Domino draft: corrector rollout | on | -15.6..-17.8 µs per round (kernel) | partly | bitwise |
-| [IDX1](#idx1-fold-the-indexers-wk-and-weights_proj-into-the-verifys-mla-projection) | Fold wk / weights_proj into the verify MLA projection | target verify: MLA projection | on | ~0 alone; enables IDX2, IDX3, IDX6 | yes | bitwise for qkv-a and gate; reduction order only for the index key and head gate |
-| [IDX2](#idx2-fusedindexfront-the-index-k-store-and-the-index-query-in-one-kernel-1-16-rows) | FusedIndexFront: index-K store + index query in one kernel (1-16 rows) | target verify: MLA DSA index front | on | -0.06..-0.20 ms/step at 1-2 requests (with IDX1) | partly | reduction order only |
-| [IDX3](#idx3-smallindexfront-a-64-cta-index-front-with-a-tma-weight-ring-17-32-rows) | SmallIndexFront: 64-CTA front with a TMA weight ring (17-32 rows) | target verify: MLA DSA index front | on | -0.18 ms at 24 rows; +0.05 ms at 18 rows | partly | reduction order only |
-| [IDX4](#idx4-run-the-index-front-first-on-the-main-stream-and-fork-the-mla-query-after-the-score-17-32-rows) | Front first on main, MLA query forked after the score (17-32 rows) | target verify: MLA stream schedule | on (DCP > 1) | -0.24 / -0.35 ms at 18 / 24 rows (with IDX3's TMA feed) | yes | bitwise |
-| [IDX5](#idx5-tcgen05-indexerscore-deepgemms-fp8-paged-logits-one-query-block-per-request-pdl-pre-wait-staging) | tcgen05 IndexerScore with per-request Q block and PDL staging | target verify: MLA DSA index score | on | -1.5..-2.3 µs per MLA layer (bench); not isolated in engine | partly | bitwise |
-| [IDX6](#idx6-tp-shard-the-replicated-mla-qkv-a-projection-and-all-gather-the-latent-from-the-gemm-epilogue) | TP-shard the MLA qkv-a projection, all-gather the latent from the epilogue | target verify: MLA projection | on (<= 16 rows, DCP = TP) | -0.12..-0.13 ms/step at 1 request | yes | bitwise |
-| [IDX7](#idx7-build-the-sparse-verify-step-view-in-one-launch) | Sparse-verify step view in one launch | target verify: step prep | on | 26 -> 2 µs per verify; step gain within noise | partly | bitwise |
-| [IDX8](#idx8-cpasync-warp-split-k-for-the-8-row-or-smaller-verify-projections-tried-not-adopted) | cp.async warp split-K projections (tried, not adopted) | target verify: MLA / KDA projections | off | +0.06..+0.23 ms/step (regression) | no | changes arithmetic |
-| [DCP1](#dcp1-select-the-dcp-top-k-with-one-local-push-and-one-early-exact-merge) | DCP top-k as one local push and one early exact merge | target verify: MLA layers (DSA top-k) | on | selection 21.9-24.6 -> 15.1-16.2 µs/layer; -0.13..-0.53 ms step p50 alone (TP8/DCP8) | yes | reduction order only |
-| [DCP2](#dcp2-exchange-the-query-and-the-head-partials-through-nvlink-mailboxes-instead-of-collectives) | Query and head partials through NVLink mailboxes | target verify: MLA layers (DCP exchange) | on | -0.10..-0.32 ms step p50 over DCP1; with DCP1 -0.28/-0.46 ms at 1/4 requests | yes | bitwise |
-| [DCP3](#dcp3-size-trtllm-gens-kv-split-from-the-ranks-share-of-the-top-k) | trtllm-gen KV split sized from the rank's top-k share | target verify: MLA layers (sparse core fallback) | on (fallback only after DCP4) | stage -99/-157 µs per step; -0.09..-0.21 ms step p50 (one job) | yes | changes arithmetic (tolerance-equal) |
-| [DCP4](#dcp4-run-the-dcp-sparse-attention-as-a-tensor-core-decode-that-pushes-its-rows-to-the-head-owners) | Pushing tensor-core sparse decode (TcsDecode / TcsDecodePair) | target verify: MLA layers (sparse core) | on | stage 20.4/26.7 -> 16.5/22.2 µs/layer; -0.21..-0.38 ms step p50 with DCP3+DCP5 | partly | changes arithmetic (tolerance-equal) |
-| [DCP5](#dcp5-spread-the-pushed-dcp-merge-over-more-ctas-and-release-the-o-proj-early-per-verify-width) | Pushed merge rows per CTA and early o-proj trigger per width | target verify: MLA layers (DCP merge) | on | -1.0..-3.4 µs/layer in microbench; no resolved step gain | partly | bitwise |
-| [KDA1](#kda1-keep-the-kda-replayssm-records-in-fp32-through-the-verify-and-the-commit) | FP32 ReplaySSM records in the KDA verify and commit | target verify: KDA layers / DFlash round: KDA commit | on | no cost vs BF16 records (within ±0.3% step); lets the MK verify run with FP32 records | yes | bitwise |
-| [KDA2](#kda2-build-every-row-sized-resource-for-one-64-row-verify-envelope) | 64-row verify envelope (requests = floor(64 / rows per request)) | target verify: all layers | on | 9-12 requests at 5 rows: 20.7-23.3 ms vs 324-344 ms eager stock | yes | bitwise |
-| [KDA3](#kda3-split-each-kda-head-over-4-ctas-instead-of-8-once-the-grid-outgrows-one-wave) | 4 CTAs per KDA head once the grid outgrows one wave | target verify: KDA layers | on | -0.18 / -0.58 ms step at 4 / 8 requests (5 rows) | yes | bitwise |
-| [KDA4](#kda4-tune-the-kda-schedule-table-behind-its-real-neighbours-over-bitwise-equal-schedules-only) | KDA schedule table tuned in the PDL chain, bitwise candidates only | target verify: KDA layers | on | 0.6-3.0 µs per KDA layer at re-tiled widths; not measured alone in serving | partly | bitwise |
-| [KDA5](#kda5-let-each-cta-prepare-only-its-own-tokens-q-and-k-also-when-a-block-has-fewer-tokens-than-the-cluster-has-ctas) | Token-owned q/k prologue with fewer tokens than CTAs | target verify: KDA layers | on | 0.3-0.5 µs per KDA layer at 1-2 requests (6 rows) | partly | bitwise |
-| [KDA6](#kda6-hand-the-o-projection-consumers-mailbox-re-arm-and-fence-to-an-idle-warp-group) | O-projection consumer's re-arm and fence handed to an idle warp group | target verify: o-projection all-reduce consumer | on | -0.03 to -0.15 ms step at 1-2 requests | yes | bitwise |
-| [KDA7](#kda7-release-the-next-layers-attnres-at-the-moe-tails-entry-from-5-rows) | Next AttnRes released at the MoE tail's entry from 5 rows | target verify: MoE tail to next layer | on | -0.12 ms (5 rows) / -0.08 ms (8 rows) at 1 request | partly | bitwise |
-| [KDA8](#kda8-fold-the-kda-commit-with-one-transposed-warp-reduction-per-step) | KDA commit fold with one transposed warp reduction per step | DFlash round: KDA commit | on | kernel 10-12% faster; step within noise alone | yes | bitwise |
-| [KDA9](#kda9-let-the-commit-launch-also-write-the-rounds-committed-lengths) | KDA commit launch writes the committed lengths | DFlash round: KDA commit | on | 3 dependent launches (14.8 µs) removed; step within noise alone | yes | bitwise |
-| [MOE1](#moe1-launch-the-routed-experts-at-the-routing-kernels-entry) | Routed experts launched at the routing kernel's entry | target verify: MoE routing -> experts | on | 20 rows -0.04 ms (one job), -0.10 pooled; 32 rows -0.23..-0.32 ms | yes | bitwise |
-| [MOE2](#moe2-run-the-tp8-routed-experts-on-claimed-work-lists-bitwise-to-the-static-split) | Claimed work-list routed experts, bitwise to the static split | target verify: MoE routed experts | on | -0.30..-0.88 ms per step (1-8 requests) | partly | bitwise |
-| [MOE3](#moe3-size-the-shared-experts-down-projection-so-it-ends-inside-the-routed-experts) | SharedDown SMs sized to end inside the routed experts | target verify: MoE shared expert | on | -0.18 ms at 10 rows; ~-0.2..-0.3 ms at 20-24 rows | partly | bitwise |
-| [MOE4](#moe4-run-the-split-k-shared-expert-on-an-urgent-stream-and-let-the-moe-tail-poll-its-rows-instead-of-joining) | Split-K shared expert on an urgent stream, tail polls instead of joining | target verify: MoE shared expert -> tail | on | -0.21..-0.27 ms at 5 rows, -0.12 ms at 8 rows | yes | bitwise |
-| [MOE5](#moe5-copy-the-routing-kernels-mxfp8-plan-into-the-5-7-row-routed-experts) | Routing plan copied into the 5-7-row experts | target verify: MoE activation quantization | on (A/B switch) | neutral on GB300; -1.3% on VR200 (sgl-project/sgl-nvidia-mega#99) | partly | bitwise |
-| [MOE6](#moe6-prefetch-the-next-weights-into-l2-from-the-routed-experts-drain-experts-ahead) | Experts L2-prefetch the next weights in their drain | target verify: MoE experts -> tail / next projection | on | -0.15..-0.17 ms at 6/8 rows; ~-0.2 ms at 12 rows (combined) | yes | bitwise |
+One row per entry, in section order. The PR column links to the PR's section.
 
-## Picking optimizations to reuse
+| ID | PR | Optimization | Phase | Default | Measured gain | Beyond K3.1 | Numerics |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| [RND1](#rnd1-compose-the-dflash-round-from-sglangs-bound-phases-including-a-transformer-corrector-draft) | [#141](#141-the-mid-curve-dflash-stack) | Compose the DFlash round from SGLang's bound phases (corrector drafts included) | DFlash round: orchestration | on | -0.09..-0.39 ms at 1-8 requests, ~103k ctx, 7 drafted tokens (alone) | partly | bitwise |
+| [RND2](#rnd2-run-the-round-over-sglangs-rank-local-draft-window-ring) | [#141](#141-the-mid-curve-dflash-stack) | Run the round over the rank-local draft window ring | DFlash round: block prep / aux under DCP | on | -0.04..-0.30 ms (combined with SGLang's ring) | partly | reduction order only |
+| [RND3](#rnd3-gather-the-input-embedding-from-the-owner-rank-instead-of-all-reducing-it) | [#141](#141-the-mid-curve-dflash-stack) | Gather the input embedding from the owner rank, no all-reduce | target verify / DFlash round: embedding | on | lookup 6.2 vs 38-41 µs; embed stage -3..-6 µs | yes | bitwise |
+| [RND4](#rnd4-prepare-the-draft-block-in-one-launch) | [#141](#141-the-mid-curve-dflash-stack) | Prepare the draft block in one launch | DFlash round: block prep | on | round prep -8 µs at 1 request; step within noise (combined) | partly | bitwise |
+| [RND5](#rnd5-stage-the-correctors-sampling-parameters-only-when-they-change) | [#141](#141-the-mid-curve-dflash-stack) | Stage corrector sampling params only when they change | Domino draft: sampling setup | on | not measured alone (4 eager ops per round) | yes | bitwise |
+| [RND6](#rnd6-plan-the-draft-and-verify-metadata-on-a-highest-priority-stream-beside-the-draft-graph) | [#141](#141-the-mid-curve-dflash-stack) | Plan draft and verify metadata on a highest-priority stream | DFlash round: metadata | on | -0.06..-0.34 ms alone; -0.10..-0.41 ms with RND9 | yes | bitwise |
+| [RND7](#rnd7-run-the-top-p-sampled-accept-with-block-verification-in-one-launch) | [#141](#141-the-mid-curve-dflash-stack) | One-launch top-p sampled accept with block verification | DFlash round: accept | on | -0.16..-0.54 ms p50; kernel 41-83 vs 184-341 µs | yes | changes arithmetic (distribution-equivalent) |
+| [RND8](#rnd8-decide-the-accept-identically-on-every-rank-with-16-cta-clusters-and-the-commit-in-the-same-launch) | [#141](#141-the-mid-curve-dflash-stack) | Rank-invariant 16-CTA accept, no broadcast, commit in the launch | DFlash round: accept | on | kernel -8 µs; round build -0.05/-0.10 ms at 1 request (combined) | yes | bitwise |
+| [RND9](#rnd9-split-the-aux-append-project-beside-the-accept-store-after-it) | [#141](#141-the-mid-curve-dflash-stack) | Split the aux append around the accept | DFlash round: aux append | on | -0.02..-0.19 ms alone (+0.10 ms at 8 requests, 4 drafted tokens); -0.10..-0.41 ms with RND6 | partly | bitwise |
+| [RND10](#rnd10-store-the-committed-aux-rows-with-one-kernel) | [#141](#141-the-mid-curve-dflash-stack) | Store committed aux rows with one kernel | DFlash round: aux store | on | -0.08..-0.33 ms; 96 ops to one 3 µs kernel | partly | bitwise |
+| [RND11](#rnd11-choose-the-aux-launch-points-store-right-after-the-accept-projection-after-the-sampling-kernel) | [#141](#141-the-mid-curve-dflash-stack) | Aux launch points: early store, projection after the sampling kernel | DFlash round: aux scheduling | on | ~0 (within noise) | partly | bitwise |
+| [RND12](#rnd12-pre-warm-one-sampled-round-per-batch-size-at-start-up) | [#141](#141-the-mid-curve-dflash-stack) | Pre-warm one sampled round per batch size at start-up | DFlash round: start-up | on (needs SGLang caller) | first sampled request 4.2-4.6 s to 0.84 s | yes | n/a |
+| [DRF1](#drf1-run-the-domino-drafts-decoder-layers-as-one-megakernel-chain) | [#141](#141-the-mid-curve-dflash-stack) | Domino draft layers on the megakernel chain | Domino draft: decoder layers | on | step -0.13..-0.30 ms at 1-8 req (with DRF5); 40 rows -0.44..-0.62 ms vs SGLang layers | partly | changes arithmetic (distribution-equivalent; draft within rel 2^-5) |
+| [DRF2](#drf2-size-the-draft-hops-mailboxes-to-the-rows-served-with-one-parity) | [#141](#141-the-mid-curve-dflash-stack) | Hop mailboxes sized to served rows, one parity | Domino draft: decoder layers | on | 147 -> 46 MB per rank; KV pool +0.31 % | yes | bitwise |
+| [DRF3](#drf3-fold-the-convs-prepare-side-into-the-conv-projections-split-k-epilogue) | [#141](#141-the-mid-curve-dflash-stack) | Conv prepare folded into the conv projection epilogue | Domino draft: decoder layers | on | -9..-16 µs per round at <= 12 rows (microbench) | partly | bitwise |
+| [DRF4](#drf4-write-the-drafts-window-core-into-the-chains-latent-in-place) | [#141](#141-the-mid-curve-dflash-stack) | Window core written into the chain's latent in place | Domino draft: attention core | on | -21..-23 µs per draft round | yes | bitwise |
+| [DRF5](#drf5-run-the-whole-draft-as-one-cuda-graph-with-the-correctors-side-work-on-forked-streams) | [#141](#141-the-mid-curve-dflash-stack) | One draft graph, corrector side work on forked streams | Domino draft: graph structure | on | head 152 -> 98 µs at 1 req (with DRF1) | yes | bitwise |
+| [DRF6](#drf6-build-the-correctors-candidate-pool-from-per-rank-top-k-and-one-nvlink-multicast-all-gather) | [#141](#141-the-mid-curve-dflash-stack) | Candidate pool via per-rank top-K and one multicast all-gather | Domino draft: corrector head | on | head 147 -> 88 µs (1 req), ~260 -> 88 µs (2-8); with DRF9 step -0.28..-0.57 ms | yes | bitwise except boundary ties |
+| [DRF7](#drf7-run-the-pool-heads-lm_head-gemm-as-a-read-once-split-k-gemm) | [#141](#141-the-mid-curve-dflash-stack) | Pool head lm_head GEMM as read-once split-K | Domino draft: corrector head | on | 57 vs 69 µs at 5-8 rows; head -7..-11 µs | yes | reduction order only |
+| [DRF8](#drf8-build-the-candidate-pool-in-one-launch-select-multicast-exchange-select) | [#141](#141-the-mid-curve-dflash-stack) | Candidate pool select, exchange and select in one launch | Domino draft: corrector head | on | head -12..-22 µs in engine | yes | bitwise |
+| [DRF9](#drf9-run-the-whole-blocks-corrector-rollout-in-one-cluster-launch) | [#141](#141-the-mid-curve-dflash-stack) | Whole-block corrector rollout in one cluster launch | Domino draft: corrector rollout | on | rollout 407 -> 235 µs (4 drafted), 664 -> 379 µs (7) | partly | reduction order only |
+| [DRF10](#drf10-hide-the-8-cta-rollouts-phase-latency-and-compute-each-ctas-cross-query-locally) | [#141](#141-the-mid-curve-dflash-stack) | Latency-hidden 8-CTA rollout, local cross query | Domino draft: corrector rollout | on | kernel -22..-25 % (bitwise) | yes | bitwise |
+| [DRF11](#drf11-run-the-rollout-on-one-16-cta-cluster-per-request-with-weights-streamed-through-a-shared-memory-ring) | [#141](#141-the-mid-curve-dflash-stack) | 16-CTA rollout with a TMA weight ring and mbarrier exchanges | Domino draft: corrector rollout | on | kernel -57..-107 µs per round; -0.07 ms per step at 3-6 req | partly | reduction order only |
+| [DRF12](#drf12-trim-the-16-cta-rollouts-per-slot-and-slot-0-latency) | [#141](#141-the-mid-curve-dflash-stack) | 16-CTA rollout: one exchange fewer, slot 0 without stalls | Domino draft: corrector rollout | on | -15.6..-17.8 µs per round (kernel) | partly | bitwise |
+| [IDX1](#idx1-fold-the-indexers-wk-and-weights_proj-into-the-verifys-mla-projection) | [#141](#141-the-mid-curve-dflash-stack) | Fold wk / weights_proj into the verify MLA projection | target verify: MLA projection | on | ~0 alone; enables IDX2, IDX3, IDX6 | yes | bitwise for qkv-a and gate; reduction order only for the index key and head gate |
+| [IDX2](#idx2-fusedindexfront-the-index-k-store-and-the-index-query-in-one-kernel-1-16-rows) | [#141](#141-the-mid-curve-dflash-stack) | FusedIndexFront: index-K store + index query in one kernel (1-16 rows) | target verify: MLA DSA index front | on | -0.06..-0.20 ms/step at 1-2 requests (with IDX1) | partly | reduction order only |
+| [IDX3](#idx3-smallindexfront-a-64-cta-index-front-with-a-tma-weight-ring-17-32-rows) | [#141](#141-the-mid-curve-dflash-stack) | SmallIndexFront: 64-CTA front with a TMA weight ring (17-32 rows) | target verify: MLA DSA index front | on | -0.18 ms at 24 rows; +0.05 ms at 18 rows | partly | reduction order only |
+| [IDX4](#idx4-run-the-index-front-first-on-the-main-stream-and-fork-the-mla-query-after-the-score-17-32-rows) | [#141](#141-the-mid-curve-dflash-stack) | Front first on main, MLA query forked after the score (17-32 rows) | target verify: MLA stream schedule | on (DCP > 1) | -0.24 / -0.35 ms at 18 / 24 rows (with IDX3's TMA feed) | yes | bitwise |
+| [IDX5](#idx5-tcgen05-indexerscore-deepgemms-fp8-paged-logits-one-query-block-per-request-pdl-pre-wait-staging) | [#141](#141-the-mid-curve-dflash-stack) | tcgen05 IndexerScore with per-request Q block and PDL staging | target verify: MLA DSA index score | on | -1.5..-2.3 µs per MLA layer (bench); not isolated in engine | partly | bitwise |
+| [IDX6](#idx6-tp-shard-the-replicated-mla-qkv-a-projection-and-all-gather-the-latent-from-the-gemm-epilogue) | [#141](#141-the-mid-curve-dflash-stack) | TP-shard the MLA qkv-a projection, all-gather the latent from the epilogue | target verify: MLA projection | on (<= 16 rows, DCP = TP) | -0.12..-0.13 ms/step at 1 request | yes | bitwise |
+| [IDX7](#idx7-build-the-sparse-verify-step-view-in-one-launch) | [#141](#141-the-mid-curve-dflash-stack) | Sparse-verify step view in one launch | target verify: step prep | on | 26 -> 2 µs per verify; step gain within noise | partly | bitwise |
+| [IDX8](#idx8-cpasync-warp-split-k-for-the-8-row-or-smaller-verify-projections-tried-not-adopted) | [#141](#141-the-mid-curve-dflash-stack) | cp.async warp split-K projections (tried, not adopted) | target verify: MLA / KDA projections | off | +0.06..+0.23 ms/step (regression) | no | changes arithmetic |
+| [DCP1](#dcp1-select-the-dcp-top-k-with-one-local-push-and-one-early-exact-merge) | [#141](#141-the-mid-curve-dflash-stack) | DCP top-k as one local push and one early exact merge | target verify: MLA layers (DSA top-k) | on | selection 21.9-24.6 -> 15.1-16.2 µs/layer; -0.13..-0.53 ms step p50 alone (TP8/DCP8) | yes | reduction order only |
+| [DCP2](#dcp2-exchange-the-query-and-the-head-partials-through-nvlink-mailboxes-instead-of-collectives) | [#141](#141-the-mid-curve-dflash-stack) | Query and head partials through NVLink mailboxes | target verify: MLA layers (DCP exchange) | on | -0.10..-0.32 ms step p50 over DCP1; with DCP1 -0.28/-0.46 ms at 1/4 requests | yes | bitwise |
+| [DCP3](#dcp3-size-trtllm-gens-kv-split-from-the-ranks-share-of-the-top-k) | [#141](#141-the-mid-curve-dflash-stack) | trtllm-gen KV split sized from the rank's top-k share | target verify: MLA layers (sparse core fallback) | on (fallback only after DCP4) | stage -99/-157 µs per step; -0.09..-0.21 ms step p50 (one job) | yes | changes arithmetic (tolerance-equal) |
+| [DCP4](#dcp4-run-the-dcp-sparse-attention-as-a-tensor-core-decode-that-pushes-its-rows-to-the-head-owners) | [#141](#141-the-mid-curve-dflash-stack) | Pushing tensor-core sparse decode (TcsDecode / TcsDecodePair) | target verify: MLA layers (sparse core) | on | stage 20.4/26.7 -> 16.5/22.2 µs/layer; -0.21..-0.38 ms step p50 with DCP3+DCP5 | partly | changes arithmetic (tolerance-equal) |
+| [DCP5](#dcp5-spread-the-pushed-dcp-merge-over-more-ctas-and-release-the-o-proj-early-per-verify-width) | [#141](#141-the-mid-curve-dflash-stack) | Pushed merge rows per CTA and early o-proj trigger per width | target verify: MLA layers (DCP merge) | on | -1.0..-3.4 µs/layer in microbench; no resolved step gain | partly | bitwise |
+| [KDA1](#kda1-keep-the-kda-replayssm-records-in-fp32-through-the-verify-and-the-commit) | [#141](#141-the-mid-curve-dflash-stack) | FP32 ReplaySSM records in the KDA verify and commit | target verify: KDA layers / DFlash round: KDA commit | on | no cost vs BF16 records (within ±0.3% step); lets the MK verify run with FP32 records | yes | bitwise |
+| [KDA2](#kda2-build-every-row-sized-resource-for-one-64-row-verify-envelope) | [#141](#141-the-mid-curve-dflash-stack) | 64-row verify envelope (requests = floor(64 / rows per request)) | target verify: all layers | on | 9-12 requests at 5 rows: 20.7-23.3 ms vs 324-344 ms eager stock | yes | bitwise |
+| [KDA3](#kda3-split-each-kda-head-over-4-ctas-instead-of-8-once-the-grid-outgrows-one-wave) | [#141](#141-the-mid-curve-dflash-stack) | 4 CTAs per KDA head once the grid outgrows one wave | target verify: KDA layers | on | -0.18 / -0.58 ms step at 4 / 8 requests (5 rows) | yes | bitwise |
+| [KDA4](#kda4-tune-the-kda-schedule-table-behind-its-real-neighbours-over-bitwise-equal-schedules-only) | [#141](#141-the-mid-curve-dflash-stack) | KDA schedule table tuned in the PDL chain, bitwise candidates only | target verify: KDA layers | on | 0.6-3.0 µs per KDA layer at re-tiled widths; not measured alone in serving | partly | bitwise |
+| [KDA5](#kda5-let-each-cta-prepare-only-its-own-tokens-q-and-k-also-when-a-block-has-fewer-tokens-than-the-cluster-has-ctas) | [#141](#141-the-mid-curve-dflash-stack) | Token-owned q/k prologue with fewer tokens than CTAs | target verify: KDA layers | on | 0.3-0.5 µs per KDA layer at 1-2 requests (6 rows) | partly | bitwise |
+| [KDA6](#kda6-hand-the-o-projection-consumers-mailbox-re-arm-and-fence-to-an-idle-warp-group) | [#141](#141-the-mid-curve-dflash-stack) | O-projection consumer's re-arm and fence handed to an idle warp group | target verify: o-projection all-reduce consumer | on | -0.03 to -0.15 ms step at 1-2 requests | yes | bitwise |
+| [KDA7](#kda7-release-the-next-layers-attnres-at-the-moe-tails-entry-from-5-rows) | [#141](#141-the-mid-curve-dflash-stack) | Next AttnRes released at the MoE tail's entry from 5 rows | target verify: MoE tail to next layer | on | -0.12 ms (5 rows) / -0.08 ms (8 rows) at 1 request | partly | bitwise |
+| [KDA8](#kda8-fold-the-kda-commit-with-one-transposed-warp-reduction-per-step) | [#141](#141-the-mid-curve-dflash-stack) | KDA commit fold with one transposed warp reduction per step | DFlash round: KDA commit | on | kernel 10-12% faster; step within noise alone | yes | bitwise |
+| [KDA9](#kda9-let-the-commit-launch-also-write-the-rounds-committed-lengths) | [#141](#141-the-mid-curve-dflash-stack) | KDA commit launch writes the committed lengths | DFlash round: KDA commit | on | 3 dependent launches (14.8 µs) removed; step within noise alone | yes | bitwise |
+| [MOE1](#moe1-launch-the-routed-experts-at-the-routing-kernels-entry) | [#141](#141-the-mid-curve-dflash-stack) | Routed experts launched at the routing kernel's entry | target verify: MoE routing -> experts | on | 20 rows -0.04 ms (one job), -0.10 pooled; 32 rows -0.23..-0.32 ms | yes | bitwise |
+| [MOE2](#moe2-run-the-tp8-routed-experts-on-claimed-work-lists-bitwise-to-the-static-split) | [#141](#141-the-mid-curve-dflash-stack) | Claimed work-list routed experts, bitwise to the static split | target verify: MoE routed experts | on | -0.30..-0.88 ms per step (1-8 requests) | partly | bitwise |
+| [MOE3](#moe3-size-the-shared-experts-down-projection-so-it-ends-inside-the-routed-experts) | [#141](#141-the-mid-curve-dflash-stack) | SharedDown SMs sized to end inside the routed experts | target verify: MoE shared expert | on | -0.18 ms at 10 rows; ~-0.2..-0.3 ms at 20-24 rows | partly | bitwise |
+| [MOE4](#moe4-run-the-split-k-shared-expert-on-an-urgent-stream-and-let-the-moe-tail-poll-its-rows-instead-of-joining) | [#141](#141-the-mid-curve-dflash-stack) | Split-K shared expert on an urgent stream, tail polls instead of joining | target verify: MoE shared expert -> tail | on | -0.21..-0.27 ms at 5 rows, -0.12 ms at 8 rows | yes | bitwise |
+| [MOE5](#moe5-copy-the-routing-kernels-mxfp8-plan-into-the-5-7-row-routed-experts) | [#141](#141-the-mid-curve-dflash-stack) | Routing plan copied into the 5-7-row experts | target verify: MoE activation quantization | on (A/B switch) | neutral on GB300; -1.3% on VR200 (sgl-project/sgl-nvidia-mega#99) | partly | bitwise |
+| [MOE6](#moe6-prefetch-the-next-weights-into-l2-from-the-routed-experts-drain-experts-ahead) | [#141](#141-the-mid-curve-dflash-stack) | Experts L2-prefetch the next weights in their drain | target verify: MoE experts -> tail / next projection | on | -0.15..-0.17 ms at 6/8 rows; ~-0.2 ms at 12 rows (combined) | yes | bitwise |
+
+## Adding a PR's optimizations
+
+A PR that adds or changes K3.1 optimizations adds its own section to this doc. The repository's
+`.claude/skills/opt-catalog` skill does most of the work.
+
+1. **Append a `## #<N>: <title>` section** at the end of the doc, with the same parts as the sections above.
+   A PR with one or two techniques may fold its reuse guidance and dependencies into the entries.
+2. **Number new entries** after the highest ID of their prefix in the doc. Use the entry format of the
+   sections above.
+3. **Append one summary row** per new entry, with the PR in the PR column.
+4. **When the PR changes or replaces an earlier entry's technique,** describe the change in a new entry.
+   Then:
+   - add a row to the earlier entry's metadata table: `| Changed by | MOE7 (#<N>): <what changed> |`;
+   - add "(changed by MOE7)" to the earlier entry's summary row;
+   - leave the rest of the earlier entry as it is. Fix it in place only to correct a mistake.
+5. **State the scope:** what the PR serves, what its entries describe, and how its numbers were measured.
+6. **Check the doc** with the skill's `scripts/check_doc.py`. Its `--pr <N>` option checks that section's
+   code paths against the PR's head, since earlier sections' paths may have moved since.
+
+## #141: The mid-curve DFlash stack
+
+### Scope and results
+
+[sgl-project/sgl-nvidia-mega#141](https://github.com/sgl-project/sgl-nvidia-mega/pull/141) adds these
+optimizations. The stack runs the DFlash2 "Domino" speculative decode of Kimi-K3.1-Pro FP4 on GB300 at
+TP8/DCP8 and TP16/DCP16, with 1 to 12 requests on a decode worker. That is the middle of the AgentX curve:
+16 to 104 concurrent users at 200 to 465 tok/s/user. The PR squashes about 100 commits and builds on
+sgl-project/sgl-nvidia-mega#87.
+
+End to end, Dynamo + SGLang prefill/decode disaggregation with this stack as the decode (the v16 build)
+reached the following, at P90 tok/s/user and total tok/s per GPU, on GB300 NVL72 with 5 drafted tokens and
+synthetic acceptance (see below):
+- 334.9 tok/s/user and 6,675 tok/s/GPU at 44 users (1 prefill + 5 decode workers, 48 GPUs);
+- 310.1 and 7,899 at 64 users (1P7D, 64 GPUs);
+- 210.8 and 12,889 at 96 users (1P5D, 48 GPUs).
+
+**How the numbers were measured.**
+- **Setup.** Measured on GB300 NVL72 with Kimi-K3.1-Pro FP4, served by Dynamo + SGLang with the megakernel
+  decode, during the campaign that built the stack.
+- **Builds.** The campaign's own builds of the stack (v12 to v16), from before #141 was ported to mega
+  `main` and megakernel API v4. The port has not been re-measured.
+- **Step-time A/Bs** alternate the two builds on the same node (ABBA), usually with forced acceptance
+  (SGLang's `SGLANG_SIMULATE_ACC_LEN`: an average accept length of 4.014 with 7 drafted tokens and 3.681
+  with 5), so both builds run the same rounds.
+- **Accuracy.** Every end-to-end point passed the campaign's GSM8K gate (0.978 to 0.982 against a 0.9
+  threshold).
+- **Trace rows** name the campaign group of the original commits ("M01" to "M37", or "S" items for code
+  that started in SGLang) and those commits. The commits are on the `k31pro-agentx/consolidated` branch of
+  sgl-nvidia-mega, or of sglang for the commits marked "SGLang".
+
+### Picking optimizations to reuse
 
 **Building blocks.** Most entries are one of a few patterns. The patterns carry to other models
 more easily than the kernels do.
@@ -261,7 +312,7 @@ The last column names the first thing to change to generalize the entry.
 - **Draft entries DRF1, DRF3 and DRF9-DRF12** are written for the DFlash2-Preview-v2 Domino draft's
   shapes. Their patterns carry over; their kernels do not.
 
-## Dependencies between entries
+### Dependencies between entries
 
 **SGLang changes the entries need.** Where an SGLang hook is missing, the megakernel declines that piece
 and SGLang's own path runs.
@@ -313,9 +364,9 @@ and SGLang's own path runs.
 - **Multicast memory.** It is taken before the KV cache is sized. DCP1, DCP2, IDX6, DRF1 and DRF8 all
   use it. DRF8 has no fallback without multicast; a binding failure fails the start-up.
 
-## The DFlash round: orchestration, embedding, accept, aux append and start-up
+### The DFlash round: orchestration, embedding, accept, aux append and start-up
 
-### RND1. Compose the DFlash round from SGLang's bound phases, including a transformer-corrector draft
+#### RND1. Compose the DFlash round from SGLang's bound phases, including a transformer-corrector draft
 
 | | |
 | --- | --- |
@@ -352,7 +403,7 @@ and SGLang's own path runs.
 
 **Is this the best approach?** Yes as the structure: binding whole phases keeps SGLang readable and lets each phase move to the megakernel on its own. But per-round Python costs about 80 µs per step against vLLM. The next step is to capture more of the round per batch size (block prep, metadata, accept, commit) in graphs, which this structure allows. The corrector-guard lift must land in SGLang for this entry to apply on `main`.
 
-### RND2. Run the round over SGLang's rank-local draft window ring
+#### RND2. Run the round over SGLang's rank-local draft window ring
 
 | | |
 | --- | --- |
@@ -399,7 +450,7 @@ The MK aux writes no ring rows, so it stays off when a ring is bound.
 
 **Is this the best approach?** Yes for a sliding-window draft under DCP. Its memory is bounded by the window and it removes per-layer collectives. For a full-attention draft, DCP attention over the sharded pool is the better trade.
 
-### RND3. Gather the input embedding from the owner rank instead of all-reducing it
+#### RND3. Gather the input embedding from the owner rank instead of all-reducing it
 
 | | |
 | --- | --- |
@@ -436,7 +487,7 @@ The MK aux writes no ring rows, so it stays off when a ring is bound.
 
 **Is this the best approach?** Yes for decode widths at TP >= 2 inside an NVLink domain. It is a general optimization and belongs in SGLang, with the extra shard freed. At prefill widths the all-reduce is amortized, so the stock path stays.
 
-### RND4. Prepare the draft block in one launch
+#### RND4. Prepare the draft block in one launch
 
 | | |
 | --- | --- |
@@ -479,7 +530,7 @@ One Triton kernel (grid: requests x block x hidden/1,024) now writes all of them
 
 **Is this the best approach?** Partly. One launch is better than four, but the measured step gain is lost in noise while the aux chain bounds the step. The better end state is block prep captured with the draft graph, with the ring's locations included and the kernel built at load.
 
-### RND5. Stage the corrector's sampling parameters only when they change
+#### RND5. Stage the corrector's sampling parameters only when they change
 
 | | |
 | --- | --- |
@@ -514,7 +565,7 @@ One Triton kernel (grid: requests x block x hidden/1,024) now writes all of them
 
 **Is this the best approach?** It is a cheap, correct-in-practice shortcut. The better place is SGLang's sampler, ideally driven by an explicit change flag from the scheduler instead of tensor identity.
 
-### RND6. Plan the draft and verify metadata on a highest-priority stream beside the draft graph
+#### RND6. Plan the draft and verify metadata on a highest-priority stream beside the draft graph
 
 | | |
 | --- | --- |
@@ -554,7 +605,7 @@ Combined with RND9: 0.29 / 0.39 / 0.41 / 0.18 / 0.10 ms (7 drafted tokens) and 0
 
 **Is this the best approach?** It is a good interim step that keeps every SGLang phase unchanged. Graph-captured or single-kernel metadata, as mega `main` is doing for DCP1, would remove the work rather than hide it, and is better once SGLang offers it for DCP.
 
-### RND7. Run the top-p sampled accept with block verification in one launch
+#### RND7. Run the top-p sampled accept with block verification in one launch
 
 | | |
 | --- | --- |
@@ -608,7 +659,7 @@ The last CTA of a request decides the accepted length (block verification as in 
 
 **Is this the best approach?** Yes for top-p with block verification on gathered logits; no library kernel covers that rule. At large TP, a shard-local accept like sgl-project/sgl-nvidia-mega#127, extended to top-p and block verification, would skip the logits gather and should win.
 
-### RND8. Decide the accept identically on every rank, with 16-CTA clusters and the commit in the same launch
+#### RND8. Decide the accept identically on every rank, with 16-CTA clusters and the commit in the same launch
 
 | | |
 | --- | --- |
@@ -652,7 +703,7 @@ The last CTA of a request decides the accepted length (block verification as in 
 
 **Is this the best approach?** Yes when the accept inputs are replicated and deterministic: identical computation is cheaper than any broadcast. It should ship with a cheap periodic cross-rank check that a test covers. With non-deterministic drafts, keep the broadcast.
 
-### RND9. Split the aux append: project beside the accept, store after it
+#### RND9. Split the aux append: project beside the accept, store after it
 
 | | |
 | --- | --- |
@@ -697,7 +748,7 @@ Combined with RND6: 0.29 / 0.39 / 0.41 / 0.18 / 0.10 ms (7 drafted tokens) and 0
 
 **Is this the best approach?** Yes in principle: work that does not depend on the accept should not wait for it. Its value shrinks as the round's main stream gets shorter and the GEMM starts to compete with the accept. A smaller fc (TP-split, or folded into the verify's last layer) would help more than any launch point.
 
-### RND10. Store the committed aux rows with one kernel
+#### RND10. Store the committed aux rows with one kernel
 
 | | |
 | --- | --- |
@@ -744,7 +795,7 @@ When SGLang's worker captures a store graph, it asks the runtime through `build_
 
 **Is this the best approach?** Yes as a kernel; one launch is the floor for this work. But it belongs in SGLang next to the writers it copies, so the two cannot drift apart.
 
-### RND11. Choose the aux launch points: store right after the accept, projection after the sampling kernel
+#### RND11. Choose the aux launch points: store right after the accept, projection after the sampling kernel
 
 | | |
 | --- | --- |
@@ -784,7 +835,7 @@ When SGLang's worker captures a store graph, it asks the runtime through `build_
 
 **Is this the best approach?** No proven gain. Keep the late projection only if the accept and round prep get shorter, which would put the aux chain on the critical path. Otherwise pick one schedule and delete both switches before merge.
 
-### RND12. Pre-warm one sampled round per batch size at start-up
+#### RND12. Pre-warm one sampled round per batch size at start-up
 
 | | |
 | --- | --- |
@@ -822,9 +873,9 @@ When SGLang's worker captures a store graph, it asks the runtime through `build_
 
 **Is this the best approach?** Yes for graph captures that must wait for KV sizing. Kernel compiles (the KDA commit, the store and block-prep Triton kernels) should move to build at load. The SGLang call has to land upstream before this does anything on `main`.
 
-## The Domino draft: layers, corrector head and rollout
+### The Domino draft: layers, corrector head and rollout
 
-### DRF1. Run the Domino draft's decoder layers as one megakernel chain
+#### DRF1. Run the Domino draft's decoder layers as one megakernel chain
 
 | | |
 | --- | --- |
@@ -868,7 +919,7 @@ Two fixes are folded in. The gate|up buffer is now 2 x the per-rank intermediate
 
 **Is this the best approach?** Partly. At 40 rows or fewer it beats SGLang's layers within the declared tolerance. It does not scale with rows, and the draft is still about 0.3 ms per round slower than vLLM's at 5-7 requests. A one-pass producer is better once 7 or more requests matter.
 
-### DRF2. Size the draft hops' mailboxes to the rows served, with one parity
+#### DRF2. Size the draft hops' mailboxes to the rows served, with one parity
 
 | | |
 | --- | --- |
@@ -904,7 +955,7 @@ Two fixes are folded in. The gate|up buffer is now 2 x the per-rank intermediate
 
 **Is this the best approach?** Yes. It is a free memory win. It must change only if draft rounds start to overlap.
 
-### DRF3. Fold the conv's prepare side into the conv projection's split-K epilogue
+#### DRF3. Fold the conv's prepare side into the conv projection's split-K epilogue
 
 | | |
 | --- | --- |
@@ -942,7 +993,7 @@ Two fixes are folded in. The gate|up buffer is now 2 x the per-rank intermediate
 
 **Is this the best approach?** Yes at 12 rows or fewer. The memory copy is the weak point. It should go once the chain serves every width, or once SGLang reads the permuted weight.
 
-### DRF4. Write the draft's window core into the chain's latent in place
+#### DRF4. Write the draft's window core into the chain's latent in place
 
 | | |
 | --- | --- |
@@ -976,7 +1027,7 @@ Two fixes are folded in. The gate|up buffer is now 2 x the per-rank intermediate
 
 **Is this the best approach?** Yes as the smallest change that removes the waste. A fused megakernel window core is the next lever if the layer chain stays latency-bound.
 
-### DRF5. Run the whole draft as one CUDA graph, with the corrector's side work on forked streams
+#### DRF5. Run the whole draft as one CUDA graph, with the corrector's side work on forked streams
 
 | | |
 | --- | --- |
@@ -1013,7 +1064,7 @@ Two fixes are folded in. The gate|up buffer is now 2 x the per-rank intermediate
 
 **Is this the best approach?** The structure is right. The staging belongs in SGLang (sgl-project/sglang#54252) once it merges. The megakernel sampler should then replace only the head and the rollout.
 
-### DRF6. Build the corrector's candidate pool from per-rank top-K and one NVLink multicast all-gather
+#### DRF6. Build the corrector's candidate pool from per-rank top-K and one NVLink multicast all-gather
 
 | | |
 | --- | --- |
@@ -1047,7 +1098,7 @@ Two fixes are folded in. The gate|up buffer is now 2 x the per-rank intermediate
 
 **Is this the best approach?** The algorithm is right. Its three-launch form is replaced by DRF8.
 
-### DRF7. Run the pool head's lm_head GEMM as a read-once split-K GEMM
+#### DRF7. Run the pool head's lm_head GEMM as a read-once split-K GEMM
 
 | | |
 | --- | --- |
@@ -1081,7 +1132,7 @@ Two fixes are folded in. The gate|up buffer is now 2 x the per-rank intermediate
 
 **Is this the best approach?** Yes for a BF16 head at 40 rows or fewer. The next gain needs fewer bytes (a lower-precision draft head), not a better schedule.
 
-### DRF8. Build the candidate pool in one launch: select, multicast exchange, select
+#### DRF8. Build the candidate pool in one launch: select, multicast exchange, select
 
 | | |
 | --- | --- |
@@ -1118,7 +1169,7 @@ Two fixes are folded in. The gate|up buffer is now 2 x the per-rank intermediate
 
 **Is this the best approach?** It is the fastest measured, but not robust enough. Before filing it needs a fallback without multicast, or multicast reserved before KV sizing. It should also converge with sgl-project/sgl-nvidia-mega#125 into one implementation.
 
-### DRF9. Run the whole block's corrector rollout in one cluster launch
+#### DRF9. Run the whole block's corrector rollout in one cluster launch
 
 | | |
 | --- | --- |
@@ -1157,7 +1208,7 @@ A later change (M16) adds a per-size choice. A captured draft-graph size runs th
 
 **Is this the best approach?** It was the right first step. DRF11 now beats it at up to 7 requests. For SGLang-wide use, sgl-project/sglang#54251 is the better home.
 
-### DRF10. Hide the 8-CTA rollout's phase latency, and compute each CTA's cross query locally
+#### DRF10. Hide the 8-CTA rollout's phase latency, and compute each CTA's cross query locally
 
 | | |
 | --- | --- |
@@ -1194,7 +1245,7 @@ Second change: CTA c's context attention reads only head c/2's 64 query columns.
 
 **Is this the best approach?** It was a good bitwise step. Today it matters only as the fallback for 8 or more requests and for 4 drafted tokens at 3 or more requests, where DRF11 does not run.
 
-### DRF11. Run the rollout on one 16-CTA cluster per request, with weights streamed through a shared-memory ring
+#### DRF11. Run the rollout on one 16-CTA cluster per request, with weights streamed through a shared-memory ring
 
 | | |
 | --- | --- |
@@ -1240,7 +1291,7 @@ A static table keyed on (corrected slots, captured batch size) picks this kernel
 
 **Is this the best approach?** Yes for 1-7 requests. At 8-14 requests a lower-shared-memory variant should replace the 8-CTA fallback.
 
-### DRF12. Trim the 16-CTA rollout's per-slot and slot-0 latency
+#### DRF12. Trim the 16-CTA rollout's per-slot and slot-0 latency
 
 | | |
 | --- | --- |
@@ -1288,9 +1339,9 @@ There was no in-engine A/B of its own. It is inside the v16 stack (campaign grou
 
 **Is this the best approach?** It is good bitwise polish. Further gains need fewer phases per slot, not more staging: there are 14 exchanges and 33 CTA barriers per slot.
 
-## Target verify: DSA indexer and MLA projections
+### Target verify: DSA indexer and MLA projections
 
-### IDX1. Fold the indexer's wk and weights_proj into the verify's MLA projection
+#### IDX1. Fold the indexer's wk and weights_proj into the verify's MLA projection
 
 | | |
 | --- | --- |
@@ -1328,7 +1379,7 @@ There was no in-engine A/B of its own. It is inside the v16 stack (campaign grou
 
 **Is this the best approach?** Yes. It costs no memory, keeps the attention columns bitwise, and vLLM, mega main and this stack all converged on it. What is left is the contract: SGLang should pack one layout, and the plugin should only declare its alignment.
 
-### IDX2. FusedIndexFront: the index-K store and the index query in one kernel (1-16 rows)
+#### IDX2. FusedIndexFront: the index-K store and the index query in one kernel (1-16 rows)
 
 | | |
 | --- | --- |
@@ -1372,7 +1423,7 @@ The grid is 32 index heads x an 8-CTA cluster (256 CTAs). Each CTA stages its 16
 
 **Is this the best approach?** No, not at 1-16 rows. It is the best MK kernel measured there: running the 64-CTA front at every width was not faster at 5 rows beside the real query (13.6 vs 13.0 µs). But its chain is about 7 µs per MLA layer (about 0.17 ms per step) slower than vLLM's at 6 rows. The fix is to schedule the front away from the MLA query: front on main with the query forked late (IDX4), or hidden under the projection as vLLM does. Re-measure `SGLANG_NVIDIA_MEGAKERNEL_INDEX_FRONT=2` on the v16 stack before deleting it.
 
-### IDX3. SmallIndexFront: a 64-CTA index front with a TMA weight ring (17-32 rows)
+#### IDX3. SmallIndexFront: a 64-CTA index front with a TMA weight ring (17-32 rows)
 
 | | |
 | --- | --- |
@@ -1412,7 +1463,7 @@ The grid is 32 index heads x an 8-CTA cluster (256 CTAs). Each CTA stages its 16
 
 **Is this the best approach?** Yes at 17-32 rows on GB300. With IDX4 the chain (14.1-16.3 µs) is below vLLM's 16.2 µs at 24 rows. The answer flips above 32 rows (shared memory), or on a GPU where FusedIndexFront fits beside the query.
 
-### IDX4. Run the index front first on the main stream and fork the MLA query after the score (17-32 rows)
+#### IDX4. Run the index front first on the main stream and fork the MLA query after the score (17-32 rows)
 
 | | |
 | --- | --- |
@@ -1454,7 +1505,7 @@ The grid is 32 index heads x an 8-CTA cluster (256 CTAs). Each CTA stages its 16
 
 **Is this the best approach?** Yes for DCP > 1 at 17-32 rows: bitwise, no new kernel, -0.24 / -0.35 ms measured. Two follow-ups: choose the order from occupancy instead of a row table, and re-measure 1-16 rows on the v16 stack, since the score and the latent changed since the v8 test.
 
-### IDX5. tcgen05 IndexerScore: DeepGEMM's FP8 paged logits, one query block per request, PDL pre-wait staging
+#### IDX5. tcgen05 IndexerScore: DeepGEMM's FP8 paged logits, one query block per request, PDL pre-wait staging
 
 | | |
 | --- | --- |
@@ -1501,7 +1552,7 @@ It is compiled with nvcc at load for the served widths against the installed Dee
 
 **Is this the best approach?** The kernel is the fastest measured and bitwise. Long term, upstream its two changes into DeepGEMM and delete the vendored copy and the nvcc dependency. Delete the mma.sync scorer now. Also cap its grid where it starts beside the front.
 
-### IDX6. TP-shard the replicated MLA qkv-a projection and all-gather the latent from the GEMM epilogue
+#### IDX6. TP-shard the replicated MLA qkv-a projection and all-gather the latent from the GEMM epilogue
 
 | | |
 | --- | --- |
@@ -1552,7 +1603,7 @@ No kernel is added. The previous layer's routed-experts L2 prefetch is re-pointe
 
 **Is this the best approach?** Yes at 1-16 rows on an NVL72-class system. It is bitwise, adds no kernel, and removes bytes instead of hiding them. The answer flips above 16 rows, without multicast, or when peer skew grows (multi-node TP, noisy neighbors). Before reuse, remove its coupling to the DCP mailbox.
 
-### IDX7. Build the sparse-verify step view in one launch
+#### IDX7. Build the sparse-verify step view in one launch
 
 | | |
 | --- | --- |
@@ -1595,7 +1646,7 @@ As torch ops that is about 17 one-CTA kernels. `prepare_sparse_verify_view` writ
 
 **Is this the best approach?** Good enough. A single launch is near the floor for a separate kernel. Producing the view in the backend's metadata would be cleaner, but would touch shared SGLang code for a 2 µs gain.
 
-### IDX8. cp.async warp split-K for the 8-row-or-smaller verify projections (tried, not adopted)
+#### IDX8. cp.async warp split-K for the 8-row-or-smaller verify projections (tried, not adopted)
 
 | | |
 | --- | --- |
@@ -1636,9 +1687,9 @@ As torch ops that is about 17 one-CTA kernels. `prepare_sparse_verify_view` writ
 
 **Is this the best approach?** No. Drop it, as the #141 follow-up plan says. Revisit only for a producer that leaves the memory system idle, and prove it with an in-engine trace of the producer.
 
-## Target verify: sparse MLA attention under DCP
+### Target verify: sparse MLA attention under DCP
 
-### DCP1. Select the DCP top-k with one local push and one early exact merge
+#### DCP1. Select the DCP top-k with one local push and one early exact merge
 
 | | |
 | --- | --- |
@@ -1687,7 +1738,7 @@ Greedy probes stayed 8/8 identical.
 
 **Is this the best approach?** Yes for DCP 8 or 16 in one NVLink domain. It selects the stock set exactly and issues no collective. The campaign's per-phase analysis (6 rows per request, 1-10 requests) puts this phase level with vLLM (-139 to +20 µs per step) but still 2.5-2.7x above its speed-of-light estimate (401-492 against 149-189 µs per step). Next steps: one kernel for the whole selection that keeps the stock tie order, and fewer candidates at DCP16.
 
-### DCP2. Exchange the query and the head partials through NVLink mailboxes instead of collectives
+#### DCP2. Exchange the query and the head partials through NVLink mailboxes instead of collectives
 
 | | |
 | --- | --- |
@@ -1731,7 +1782,7 @@ The mailboxes are Lamport-style. The payload signals its own arrival against a s
 
 **Is this the best approach?** Yes for DCP = TP in one NVLink domain up to 64 rows. It is bitwise, leaves no collective in the MLA layers, and is what DCP4 pushes into. The answer flips at wider steps, where 6+ MB of partials per rank per layer could favor a V-pre-projected push. It also flips for DCP != TP or groups that span NVLink domains.
 
-### DCP3. Size trtllm-gen's KV split from the rank's share of the top-k
+#### DCP3. Size trtllm-gen's KV split from the rank's share of the top-k
 
 | | |
 | --- | --- |
@@ -1767,7 +1818,7 @@ The mailboxes are Lamport-style. The payload signals its own arrival against a s
 
 **Is this the best approach?** Yes. For a trtllm-gen DCP core it is a one-line fix with no new kernel, and it should go to SGLang's stock DCP call as well. It is only slower for heavily skewed rows, which stay correct.
 
-### DCP4. Run the DCP sparse attention as a tensor-core decode that pushes its rows to the head owners
+#### DCP4. Run the DCP sparse attention as a tensor-core decode that pushes its rows to the head owners
 
 | | |
 | --- | --- |
@@ -1815,7 +1866,7 @@ The epilogue pushes the merged BF16 rows and base-2 LSEs straight into the head 
 
 **Is this the best approach?** Yes up to 76 rows on GB300 with 96 gathered heads. It is within 0.4-0.8 µs per layer of vLLM. The campaign's per-phase analysis puts attention, DCP value and o-proj level with vLLM, at 1.4-1.6x the speed-of-light estimate (439-778 against 268-557 µs per step). The answer flips past one wave of pairs, where a one-CTA-per-row pushing core is needed. It also flips where bitwise parity with stock is required; then trtllm-gen with DCP3 is the choice.
 
-### DCP5. Spread the pushed DCP merge over more CTAs and release the o-proj early, per verify width
+#### DCP5. Spread the pushed DCP merge over more CTAs and release the o-proj early, per verify width
 
 | | |
 | --- | --- |
@@ -1868,9 +1919,9 @@ In nsys at 4 requests the first commit cut the merge tail from 10.4 to 5.8 µs. 
 
 **Is this the best approach?** Not clearly. It is bitwise and costs nothing, but its kernel-level gain did not show in the measured step. Keep the table as a constant. Spend further effort on the early merge start from 18 rows and on a load-time sweep, not on extending this table by hand.
 
-## Target verify: KDA layers and the KDA commit
+### Target verify: KDA layers and the KDA commit
 
-### KDA1. Keep the KDA ReplaySSM records in FP32 through the verify and the commit
+#### KDA1. Keep the KDA ReplaySSM records in FP32 through the verify and the commit
 
 | | |
 | --- | --- |
@@ -1908,7 +1959,7 @@ In nsys at 4 requests the first commit cut the merge tail from 10.4 to 5.8 µs. 
 
 **Is this the best approach?** Yes, for any verify that keeps FP32 conv outputs in its recurrence: FP32 records replay exactly what the verify computed, at no measurable cost. BF16 records win when ring memory limits the request slots, or when the verify rounds to BF16 anyway.
 
-### KDA2. Build every row-sized resource for one 64-row verify envelope
+#### KDA2. Build every row-sized resource for one 64-row verify envelope
 
 | | |
 | --- | --- |
@@ -1948,7 +1999,7 @@ In nsys at 4 requests the first commit cut the merge tail from 10.4 to 5.8 µs. 
 
 **Is this the best approach?** Yes for the mid-curve loads measured, where engines rarely exceed 10-12 requests. Once engines regularly run more than 64 rows (notably 8-row blocks above 8 requests), a two-pass verify or a 128-row tier pays off.
 
-### KDA3. Split each KDA head over 4 CTAs instead of 8 once the grid outgrows one wave
+#### KDA3. Split each KDA head over 4 CTAs instead of 8 once the grid outgrows one wave
 
 | | |
 | --- | --- |
@@ -1985,7 +2036,7 @@ In nsys at 4 requests the first commit cut the merge tail from 10.4 to 5.8 µs. 
 
 **Is this the best approach?** Yes on GB300 TP8 from 3 requests. It flips toward 8 CTAs for small grids (1-2 requests, TP16 at low counts) and maybe toward a persistent schedule on GPUs with fewer SMs. The hand-kept table is the weak part (KDA4).
 
-### KDA4. Tune the KDA schedule table behind its real neighbours, over bitwise-equal schedules only
+#### KDA4. Tune the KDA schedule table behind its real neighbours, over bitwise-equal schedules only
 
 | | |
 | --- | --- |
@@ -2022,7 +2073,7 @@ In nsys at 4 requests the first commit cut the merge tail from 10.4 to 5.8 µs. 
 
 **Is this the best approach?** The method is: measure inside the chain and accept only bitwise-equal candidates, so tuning never touches numerics. The hand-kept table does not scale past one configuration; an offline chain-sweep script that regenerates it is the better tool.
 
-### KDA5. Let each CTA prepare only its own token's q and k, also when a block has fewer tokens than the cluster has CTAs
+#### KDA5. Let each CTA prepare only its own token's q and k, also when a block has fewer tokens than the cluster has CTAs
 
 | | |
 | --- | --- |
@@ -2059,7 +2110,7 @@ In nsys at 4 requests the first commit cut the merge tail from 10.4 to 5.8 µs. 
 
 **Is this the best approach?** A free, bitwise step worth keeping, not the end state: ownership for any token-to-CTA ratio, combined with #107's early loads, would reach more widths.
 
-### KDA6. Hand the o-projection consumer's mailbox re-arm and fence to an idle warp group
+#### KDA6. Hand the o-projection consumer's mailbox re-arm and fence to an idle warp group
 
 | | |
 | --- | --- |
@@ -2097,7 +2148,7 @@ In nsys at 4 requests the first commit cut the merge tail from 10.4 to 5.8 µs. 
 
 **Is this the best approach?** Yes as a local, bitwise fix while the fence must stay. A new design should clear slots off the critical path, which removes the cost from every consumer instead of hiding it in one.
 
-### KDA7. Release the next layer's AttnRes at the MoE tail's entry from 5 rows
+#### KDA7. Release the next layer's AttnRes at the MoE tail's entry from 5 rows
 
 | | |
 | --- | --- |
@@ -2134,7 +2185,7 @@ In nsys at 4 requests the first commit cut the merge tail from 10.4 to 5.8 µs. 
 
 **Is this the best approach?** Yes as a free launch-order change, but it converts only about a fifth of the earlier start into time. An L2 prefetch of the in-projection weights is needed for the rest.
 
-### KDA8. Fold the KDA commit with one transposed warp reduction per step
+#### KDA8. Fold the KDA commit with one transposed warp reduction per step
 
 | | |
 | --- | --- |
@@ -2172,7 +2223,7 @@ In nsys at 4 requests the first commit cut the merge tail from 10.4 to 5.8 µs. 
 
 **Is this the best approach?** The best one-launch variant measured. The state round trip remains, and only a lazy or fused commit removes it, once the radix-cache reads are handled.
 
-### KDA9. Let the commit launch also write the round's committed lengths
+#### KDA9. Let the commit launch also write the round's committed lengths
 
 | | |
 | --- | --- |
@@ -2205,9 +2256,9 @@ In nsys at 4 requests the first commit cut the merge tail from 10.4 to 5.8 µs. 
 
 **Is this the best approach?** Yes: no launch beats one, and the commit is the one kernel every megakernel round runs.
 
-## Target verify: MoE
+### Target verify: MoE
 
-### MOE1. Launch the routed experts at the routing kernel's entry
+#### MOE1. Launch the routed experts at the routing kernel's entry
 
 | | |
 | --- | --- |
@@ -2250,7 +2301,7 @@ At TP8 verify 9-40 rows, routing now releases the experts at its entry. Their la
 
 **Is this the best approach?** Yes as a mechanism: bitwise, free at the served widths, one launch fewer. But the MoE time was elsewhere: the experts' own time after routing (69-71 µs at 20 rows, vLLM 61.9 µs), which MOE2 closed. It flips at 5-8 rows, or wherever the early grid takes SMs a later kernel needs.
 
-### MOE2. Run the TP8 routed experts on claimed work lists, bitwise to the static split
+#### MOE2. Run the TP8 routed experts on claimed work lists, bitwise to the static split
 
 | | |
 | --- | --- |
@@ -2292,7 +2343,7 @@ At TP8 verify 9-40 rows, routing now releases the experts at its entry. Their la
 
 **Is this the best approach?** Yes for TP8 4-64 rows on GB300: it matches vLLM's best engine and keeps the static engine's bits. It gives nothing where all CTAs stream evenly. TP16 needs a port first.
 
-### MOE3. Size the shared expert's down projection so it ends inside the routed experts
+#### MOE3. Size the shared expert's down projection so it ends inside the routed experts
 
 | | |
 | --- | --- |
@@ -2336,7 +2387,7 @@ At TP8 verify 9-40 rows, routing now releases the experts at its entry. Their la
 
 **Is this the best approach?** Not long term. A table re-swept whenever the experts get faster, and different per GPU, is fragile. A build-time cost model or self-balancing schedule would hold across shapes. Until then, the per-width table with a pinned K split is measured and practical.
 
-### MOE4. Run the split-K shared expert on an urgent stream and let the MoE tail poll its rows instead of joining
+#### MOE4. Run the split-K shared expert on an urgent stream and let the MoE tail poll its rows instead of joining
 
 | | |
 | --- | --- |
@@ -2380,7 +2431,7 @@ At TP8 verify 9-40 rows, routing now releases the experts at its entry. Their la
 
 **Is this the best approach?** Yes at 5-8 rows: bitwise, and it removes a dependency the data flow already covers. Combine it with sgl-project/sgl-nvidia-mega#133's epilogue push. It flips if the tail ever stops polling its own rank's rows.
 
-### MOE5. Copy the routing kernel's MXFP8 plan into the 5-7-row routed experts
+#### MOE5. Copy the routing kernel's MXFP8 plan into the 5-7-row routed experts
 
 | | |
 | --- | --- |
@@ -2419,7 +2470,7 @@ At TP8 verify 9-40 rows, routing now releases the experts at its entry. Their la
 
 **Is this the best approach?** Not proven on GB300: neutral at 5 rows, and the opposite measured at TP16. It is bitwise and harmless here, and right where per-CTA quantization is exposed (VR200). Make it a per-architecture decision and drop the switch.
 
-### MOE6. Prefetch the next weights into L2 from the routed experts' drain ("experts ahead")
+#### MOE6. Prefetch the next weights into L2 from the routed experts' drain ("experts ahead")
 
 | | |
 | --- | --- |
@@ -2468,7 +2519,7 @@ Official PD runs with the 6/8-row table were +2.1% (c24) and +2.7% (c16) P90 tok
 
 **Is this the best approach?** The in-kernel, producer-side form is the best measured option: it beats the side stream and uses idle HBM time. The static width table is not. The path is bitwise and never measured a loss at 16 MiB, so it should run wherever the experts run (TP16 too, as sgl-project/sgl-nvidia-mega#132 does), keeping the tail shard first and tying the cap to drain time.
 
-## Tried and not adopted
+### Tried and not adopted
 
 These were built or measured during the campaign and are not part of the shipped defaults. Several are
 still in the code behind a development switch and should be deleted or re-measured before merge.
@@ -2496,7 +2547,7 @@ still in the code behind a development switch and should be deleted or re-measur
 | Aux projection after the sampling kernel; early aux store | RND11 | about 0 | on, behind switches; pick one schedule |
 | TP-split aux fc (SGLang's `SGLANG_OPT_DFLASH_TP_AUX_FC`) | RND9 | step -0.03..-0.13 ms but acceptance length -0.34% | not used in the measured stack |
 
-## Sources
+### Sources
 
 - **This stack:** sgl-project/sgl-nvidia-mega#141.
   - Its original commits are on sgl-nvidia-mega's `k31pro-agentx/consolidated` branch.

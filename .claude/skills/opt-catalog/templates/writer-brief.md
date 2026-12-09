@@ -7,7 +7,8 @@
 <PR> (<one line: what the stack is, how many commits, which model / hardware>) needs a doc that lists **each
 optimization individually**, so that later someone can pick a few and generalize them to other problem
 sizes, parallel configs, concurrencies or models. You write one cluster of entries. The parent assembles
-all clusters into `<doc path>` and writes the intro, glossary, summary table and applicability matrix.
+all clusters into this PR's section of `<doc path>` (one top-level section per PR) and writes the scope,
+summary rows, applicability matrix and dependencies.
 
 Every entry must answer, honestly and concretely:
 1. What does the optimization do?
@@ -33,6 +34,10 @@ Every entry must answer, honestly and concretely:
 - Upstream alternatives: `<main branch / other PRs / other repos to compare against>`.
 - Evidence: `<campaign / benchmark dirs, PR bodies, profiles>`.
 - Existing prose: `<model page or design doc>`. Repo rules: `<AGENTS.md / CONTRIBUTING>`.
+- Earlier sections of the doc, if it exists: `<doc path>`. Use the same phase names and prefixes.
+  The entries of earlier PRs that this PR changes are `<IDs, or none>`. Read them; your entry for the
+  change says what changed against them and why, and the parent adds a "Changed by" row to them. Do not
+  rewrite earlier entries.
 
 ## Glossary
 
@@ -71,8 +76,9 @@ Copy `templates/entry.md` from the skill exactly:
   - A negative delta is faster, in the text and in the summary line.
 - **Labels.** Campaign labels (build names, lever and round codes, group ids) and original commit SHAs go
   in the Trace row only. In the body, say what the change did ("this change alone"), not its code name.
-- No internal task ids, local paths or `@` mentions. Write PRs as `<org>/<repo>#N` (a bare `#N` links to
-  the repo the doc lives in).
+- No internal task ids, local paths or `@` mentions. Write PRs as `<org>/<repo>#N`; a bare `#N` means
+  the repo the doc lives in. Repository files do not autolink either form; the section's scope links the
+  PR itself.
 - Repo-relative code paths that exist in `<rev>`.
 - At least two real alternatives when they exist (stock path, other kernel or schedule, library kernel,
   other framework's approach, other contributors' implementation, compiler / graph-level approach).
@@ -83,7 +89,9 @@ Copy `templates/entry.md` from the skill exactly:
 ## Output
 
 Write to `<sections dir>/<cluster>.md`, starting with `<!-- cluster: <name> -->`.
-- IDs are `<PREFIX>1..n` (no hyphen), in reading order.
+- IDs are `<PREFIX><n>` (no hyphen), in reading order, starting at `<next free number per prefix>` (the
+  doc's IDs are unique across PRs; a new doc starts at 1).
+- Entry headings are `#### <ID>. <title>` (the PR's section is `##`, its phases `###`).
 - End with:
 
 ```summary
@@ -94,5 +102,6 @@ Final reply:
 - the entry IDs with titles;
 - what you merged, split or left out, and why;
 - tried-and-dropped paths you found;
+- for each earlier entry your entries change: its ID and a one-line "Changed by" text;
 - facts you could not verify;
 - anything wrong elsewhere that you noticed: stale docs, missing tests, inventory errors.

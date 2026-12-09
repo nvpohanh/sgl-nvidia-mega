@@ -11,10 +11,12 @@ configuration with that reason. It builds on its own
 copy of the Kimi K3 base (`kimi_k31/k3` and its kernels in `kimi_k31/sm103/k3`), so
 `sgl_nvidia_mega/kimi_k3` and the Kimi K3 path are unchanged.
 
-[kimi_k31_optimizations.md](kimi_k31_optimizations.md) describes each optimization of the
-TP8/DCP8 and TP16/DCP16 DFlash round one by one: what it does and why it helps, its
-constraints, where else it applies (other row counts, parallel layouts, concurrencies and
-models), its measured gain, its alternatives and whether it is the best approach.
+[kimi_k31_optimizations.md](kimi_k31_optimizations.md) describes the K3.1 optimizations one by
+one, with a section for each PR that adds them (so far #141, the TP8/DCP8 and TP16/DCP16
+DFlash round). For each optimization it gives what it does and why it helps, its constraints,
+where else it applies (other row counts, parallel layouts, concurrencies and models), its
+measured gain, its alternatives and whether it is the best approach. A PR that adds or changes
+K3.1 optimizations adds its own section there.
 
 The verify needs SGLang's KDA ReplaySSM spec rings (`--enable-linear-replayssm-spec`).
 Their raw k / v records are stored in the dtype SGLang's pool declares for them, BF16
