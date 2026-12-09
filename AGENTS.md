@@ -22,6 +22,15 @@ copy of SGLang's step) runs it without the megakernel's kernels.
 [README.md](README.md) lists the supported models; each model's page in
 `docs/models/` describes what its megakernel covers and how to launch it.
 
+Skills are step-by-step workflows for agents: one directory each under
+`.agents/skills/`, whose `SKILL.md` says when to use it and how. Read a skill's
+`SKILL.md` before you do its task. Add a new skill there and list it here.
+
+- [`opt-catalog`](.agents/skills/opt-catalog/SKILL.md): write a model's
+  per-optimization doc, `docs/models/<model>_optimizations.md`, or add a PR's
+  section to it. Use it when a PR adds or changes the optimizations of a model
+  that has such a doc (today Kimi K3.1).
+
 ## 1. Dev guide
 
 ### What belongs here

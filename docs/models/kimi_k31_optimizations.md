@@ -155,7 +155,7 @@ One row per entry, in section order. The PR column links to the PR's section.
 ## Adding a PR's optimizations
 
 A PR that adds or changes K3.1 optimizations adds its own section to this doc. The repository's
-`.claude/skills/opt-catalog` skill does most of the work.
+[`opt-catalog`](../../.agents/skills/opt-catalog/SKILL.md) agent skill does most of the work.
 
 1. **Append a `## #<N>: <title>` section** at the end of the doc, with the same parts as the sections above.
    A PR with one or two techniques may fold its reuse guidance and dependencies into the entries.
