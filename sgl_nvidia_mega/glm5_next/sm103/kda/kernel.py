@@ -135,6 +135,14 @@ class KdaClusterSplit:
        20: ring_rawk    [S_ring, H, L, 128] BF16
        21: ring_g       [S_ring, H, L, 128] FP32
        22: ring_beta    [S_ring, H, L] FP32
+      When ring_rows_arg=True (request-scoped ReplaySSM ring, SGLang's KDA default):
+       23: ring_rows    [B_req] Int32 (ring row per request; scratch_rows keep indexing
+                        the conv window, so the two may differ)
+      When fold_gate_proj=True (layer-megakernel step 1: g_b_proj folded in):
+       11: g_a          [M, 128] BF16 (stride-tolerant, 16B aligned) instead of onorm_g
+       23 + ring_rows_arg: g_b_weight [D, 128] BF16; onorm_g = BF16(g_a @ g_b_weight.T)
+                        is computed per output channel in the prologue (FP32 accumulate,
+                        BF16 round as F.linear's output; accumulation order only).
     """
 
     def __init__(
@@ -149,6 +157,8 @@ class KdaClusterSplit:
         fast_math: bool = False,
         separate_ring_index: bool = False,
         zero_slot_valid: bool = True,
+        ring_rows_arg: bool = False,
+        fold_gate_proj: bool = False,
     ):
         limit = 16 if replayssm else 8
         if not 1 <= tokens <= limit:
@@ -162,6 +172,11 @@ class KdaClusterSplit:
         self.fast_math = bool(fast_math)
         self.separate_ring_index = bool(separate_ring_index)
         self.zero_slot_valid = bool(zero_slot_valid)
+        self.ring_rows_arg = bool(ring_rows_arg)
+        self.fold_gate_proj = bool(fold_gate_proj)
+        self.gate_weight_index = 23 + int(self.ring_rows_arg)
+        assert not self.ring_rows_arg or replayssm
+        assert not self.fold_gate_proj or (replayssm and tokens <= 8)
 
         early, lanes, self.occupancy, cluster, evict = (*schedule, 0, 0)[:5]
         self.early = bool(early)
@@ -193,6 +208,7 @@ class KdaClusterSplit:
         # Token-owned prologue when T == cluster in ReplaySSM verify: each CTA p
         # convolves, activates, normalizes token p's q/k and multicasts via DSMEM.
         self.owned_tokens = replayssm and tokens == self.cluster
+        assert not (self.fold_gate_proj and self.owned_tokens)
         if self.owned_tokens and not _OWNED_LOGGED:
             _OWNED_LOGGED.append(True)
             logger.info(
@@ -223,6 +239,9 @@ class KdaClusterSplit:
             slot = slots[request]
             conv_slot, offset = slot, 0
             scratch_row = args[17][request]
+            ring_row = scratch_row if self.separate_ring_index else slot
+            if cutlass.const_expr(self.ring_rows_arg):
+                ring_row = args[23][request]
         elif cutlass.const_expr(T == 1):
             slot = slots[token]
             conv_slot, offset, writes = slot, 0, [slot]
@@ -235,6 +254,8 @@ class KdaClusterSplit:
         padded = slot < 0 if (self.replayssm or self.zero_slot_valid) else slot <= 0
         if cutlass.const_expr(self.replayssm):
             padded = padded | (scratch_row < 0)
+            if cutlass.const_expr(self.ring_rows_arg):
+                padded = padded | (ring_row < 0)
 
         if padded:
             cute.arch.griddepcontrol_wait()
@@ -330,11 +351,20 @@ class KdaClusterSplit:
                 if cutlass.const_expr(self.owned_tokens):
                     betas, gates, inputs = self.owned_prologue(
                         args,
-                        (token, slot, scratch_row, partition, head, thread, lane),
+                        (token, slot, scratch_row, partition, head, thread, lane, ring_row),
                         (taps, coeff, dim, qk_channel, value_channel, value_base),
                         (shared_q, shared_k, shared_v, reductions, qk_barrier),
                     )
                 else:
+                    if cutlass.const_expr(self.fold_gate_proj):
+                        # Static g_b rows of this thread's output channel, before the
+                        # dependency wait (they never depend on the previous kernel).
+                        gate_w = [
+                            load_weight_bf16x8(
+                                at(args[self.gate_weight_index], qk_channel, 8 * i)
+                            )
+                            for i in range(16)
+                        ]
                     cute.arch.griddepcontrol_wait()
                     inputs = cute.make_rmem_tensor(3 * T, BFloat16)
                     betas, gates = [], []
@@ -356,7 +386,9 @@ class KdaClusterSplit:
                                 gates.append(gate[row, qk_channel])
                         else:
                             betas.append(Float32(beta[row, head]))
-                            if cutlass.const_expr(not defer_norm_gate):
+                            if cutlass.const_expr(self.fold_gate_proj):
+                                gates.append(self.gate_dot(gate, row, gate_w))
+                            elif cutlass.const_expr(not defer_norm_gate):
                                 gates.append(Float32(gate[row, qk_channel]))
                     cute.arch.griddepcontrol_launch_dependents()
 
@@ -407,9 +439,7 @@ class KdaClusterSplit:
                         if cutlass.const_expr(not defer_norm_gate):
                             gates[t] = act(4 * T + t, Float32(gates[t]))
                         if cutlass.const_expr(self.replayssm):
-                            ring_slot = (
-                                scratch_row if self.separate_ring_index else slot
-                            )
+                            ring_slot = ring_row
                             if partition == 0:
                                 args[20][Int64(ring_slot), head, t, thread] = BFloat16(
                                     k
@@ -573,6 +603,25 @@ class KdaClusterSplit:
                                         conv_page[channel, i] = value
 
     @cute.jit
+    def gate_dot(self, g_a, row, gate_w):
+        """BF16(g_a[row, :] . g_b_weight[channel, :]) with FP32 accumulation: 16 partial
+        chains of 8 products, then a pairwise tree (the output of F.linear up to order)."""
+        partial_arr = cute.make_rmem_tensor(16, Float32)
+        for i in cutlass.range_constexpr(16):
+            words = load_activation_bf16x8(at(g_a, row, 8 * i))
+            acc = Float32(0)
+            for e in cutlass.range_constexpr(4):
+                x0, x1 = unpack_bf16(words[e])
+                w0, w1 = unpack_bf16(gate_w[i][e])
+                acc = fma(x0, w0, acc)
+                acc = fma(x1, w1, acc)
+            partial_arr[i] = acc
+        for shift in cutlass.range_constexpr(3, -1, -1):
+            for i in cutlass.range_constexpr(1 << shift):
+                partial_arr[i] += partial_arr[i | (1 << shift)]
+        return Float32(BFloat16(partial_arr[0]))
+
+    @cute.jit
     def activation(self, value):
         if cutlass.const_expr(self.fast_math):
             return cute.arch.rcp_approx(
@@ -585,7 +634,7 @@ class KdaClusterSplit:
         """Token-owned prologue (ReplaySSM, T == cluster)."""
         T: cutlass.Constexpr = self.tokens
         x, beta, gate, scale = args[0], args[5], args[11], args[14]
-        token, slot, scratch_row, own, head, thread, lane = ids
+        token, slot, scratch_row, own, head, thread, lane, ring_row = ids
         taps, coeff, dim, qk_channel, value_channel, value_base = conv
         shared_q, shared_k, shared_v, reductions, qk_barrier = shared
         warp = thread // 32
@@ -633,7 +682,7 @@ class KdaClusterSplit:
             act = sigmoids(raw)
         q, k = acc[0] * act[0], acc[1] * act[1]
         betas = [act[2 + T + t] for t in range(T)]
-        ring_slot = scratch_row if self.separate_ring_index else slot
+        ring_slot = ring_row
         args[20][Int64(ring_slot), head, own, thread] = BFloat16(k)
         if thread == 0:
             args[22][Int64(ring_slot), head, own] = act[3 + 2 * T]
@@ -960,6 +1009,8 @@ class KdaClusterSplit:
                             if self.separate_ring_index
                             else args[8][request]
                         )
+                        if cutlass.const_expr(self.ring_rows_arg):
+                            ring_slot = args[23][request]
                         args[21][
                             Int64(ring_slot), head, token, value_base + features[i]
                         ] = log_decay
