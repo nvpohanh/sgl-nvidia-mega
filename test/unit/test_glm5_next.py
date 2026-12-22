@@ -607,6 +607,21 @@ def test_gemm_tgv_hook_inert_when_inactive_and_active_when_enabled():
     assert len(orig_called) == 2
 
 
+def test_fused_route_max_m_env_defaults_parses_and_clamps(monkeypatch):
+    env = moe_constants.MOE_FLASH_FUSED_ROUTE_MAX_M_ENV
+    monkeypatch.delenv(env, raising=False)
+    assert moe_runtime.fused_route_max_m() == moe_constants.MOE_FLASH_FUSED_ROUTE_MAX_M == 4
+    monkeypatch.setenv(env, "6")
+    assert moe_runtime.fused_route_max_m() == 6
+    monkeypatch.setenv(env, "99")
+    assert moe_runtime.fused_route_max_m() == moe_constants.MAX_ROWS
+    monkeypatch.setenv(env, "-3")
+    assert moe_runtime.fused_route_max_m() == 0
+    monkeypatch.setenv(env, "six")
+    with pytest.raises(ValueError):
+        moe_runtime.fused_route_max_m()
+
+
 def test_launch_mega_moe_fp32_passes_keyword_args_for_bypassed_and_standard():
     import inspect
 

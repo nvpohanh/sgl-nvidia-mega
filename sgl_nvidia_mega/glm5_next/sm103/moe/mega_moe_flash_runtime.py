@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import types
 from typing import Callable, Dict, Optional, Tuple
 
@@ -13,7 +14,16 @@ import torch
 from sglang.srt.layers.layer_boundary.output import DeferredFinalize
 
 from . import weights as W
-from .constants import HIDDEN, MOE_FLASH_MAX_M, NUM_EXPERTS, SWIGLU_LIMIT, TOP_K
+from .constants import (
+    HIDDEN,
+    MAX_ROWS,
+    MOE_FLASH_FUSED_ROUTE_MAX_M,
+    MOE_FLASH_FUSED_ROUTE_MAX_M_ENV,
+    MOE_FLASH_MAX_M,
+    NUM_EXPERTS,
+    SWIGLU_LIMIT,
+    TOP_K,
+)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
@@ -55,6 +65,24 @@ _PREPARED_EXPERTS: dict[int, PreparedMoeLayer] = {}
 
 def mega_nvfp4_moe_max_m() -> int:
     return MOE_FLASH_MAX_M
+
+
+def fused_route_max_m() -> int:
+    """Largest M routed in-kernel (``route_in_smem``) instead of by ``MoeRouteTop8_Flash``.
+
+    Read once per runtime (at construction) so CUDA-graph capture and replay agree. Both paths run
+    the same ``top8_rows_288`` and the same routing PTX on the same FP32/BF16 inputs, so they
+    select the same experts with bit-identical weights (see ``launch_moe_to_fp32``)."""
+    raw = os.environ.get(MOE_FLASH_FUSED_ROUTE_MAX_M_ENV, "")
+    if not raw.strip():
+        return MOE_FLASH_FUSED_ROUTE_MAX_M
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{MOE_FLASH_FUSED_ROUTE_MAX_M_ENV} must be an integer, got {raw!r}"
+        ) from exc
+    return max(0, min(val, MAX_ROWS))
 
 
 def get_prepared_moe_layer(experts: object) -> Optional[PreparedMoeLayer]:
@@ -153,6 +181,7 @@ class MegaMoeFlashRuntime:
 
         self.device = device
         self.max_m = mega_nvfp4_moe_max_m()
+        self.fused_route_max_m = min(fused_route_max_m(), self.max_m)
         dev_idx = (
             device.index if device.index is not None else torch.cuda.current_device()
         )
@@ -300,12 +329,16 @@ class MegaMoeFlashRuntime:
         # Non-fused engines (for 5 <= M <= 16 and pre-routed topk)
         for qa in q_accs:
             self._get_engine(inter, qa, swiglu_limit, False, False, False)
-        # Routing + fused_route=True engines (for M <= 4)
-        qa_small = _pick_q_acc(inter, 4)
+        # Routing + fused_route=True engines (for M <= fused_route_max_m), one per q_acc the
+        # fused range can pick (TP4: q_acc 1 for M <= 6, 2 above; TP8: 1 for M <= 8).
+        fused_qas = sorted(
+            {_pick_q_acc(inter, m) for m in range(1, self.fused_route_max_m + 1)}
+        )
         for lb in logits_bf16_modes:
             for bb in bias_bf16_modes:
                 self._get_route(lb, bb)
-                self._get_engine(inter, qa_small, swiglu_limit, True, lb, bb)
+                for qa in fused_qas:
+                    self._get_engine(inter, qa, swiglu_limit, True, lb, bb)
 
     def launch_moe_to_fp32(
         self,
@@ -361,8 +394,12 @@ class MegaMoeFlashRuntime:
             bias_c = routing_bias.contiguous()
             lb = logits_c.dtype == torch.bfloat16
             bb = bias_c.dtype == torch.bfloat16
-            if m <= 4:
-                # In-SMEM fused top-8 routing (zero routing launch!)
+            if m <= self.fused_route_max_m:
+                # In-SMEM fused top-8 routing (zero routing launch!). Exact w.r.t. the standalone
+                # path below: both call routing.top8_rows_288 on the same logits/bias loads with
+                # the same routing_sigmoid / routing_key / routing_weight PTX; the standalone
+                # kernel's FP32 global round-trip of ids/weights is lossless, and pack_in_smem
+                # reads the same (ids, weights) pairs from SMEM instead of global memory.
                 eng = self._get_engine(inter, qa, swiglu_limit, True, lb, bb)
                 id_ptr = Int64(logits_c.data_ptr())
                 wt_ptr = Int64(bias_c.data_ptr())
@@ -559,10 +596,12 @@ def prepare_nvfp4_moe_layer(layer, quant_method) -> bool:
     rt.precompile_for_inter(inter=inter, swiglu_limit=swiglu_limit)
     if first:
         logger.info(
-            "Nvfp4MoeSmallM_Flash: ready (inter=%d, swiglu_limit=%.2f, max_m=%d, nclusters=%d)",
+            "Nvfp4MoeSmallM_Flash: ready (inter=%d, swiglu_limit=%.2f, max_m=%d, "
+            "fused_route_max_m=%d, nclusters=%d)",
             inter,
             swiglu_limit,
             rt.max_m,
+            rt.fused_route_max_m,
             rt.nclusters,
         )
     return True
