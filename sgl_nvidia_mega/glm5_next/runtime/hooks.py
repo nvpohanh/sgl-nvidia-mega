@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import logging
+import os
 from typing import Any, Optional
 
 import torch
@@ -770,6 +771,25 @@ def _around_glm5_next_decoder_layer_forward(
 # ---------------------------------------------------------------------------
 # Slot 3: kda_cluster (SM103 CTA-cluster KDA verify)
 # ---------------------------------------------------------------------------
+# SGLANG_NVIDIA_MEGA_KDA_EARLY_HANDBACK=1: when the KDA backend is known to hand the verify back
+# for a static reason (the ReplaySSM request ring), hand the whole linear-attention forward back
+# at layer level instead. The layer-level hook path would otherwise run SGLang's verify with two
+# extra .contiguous() copies (f_a, g_a) and two separate f_b / g_b GEMMs, where SGLang's own
+# forward runs one strided bmm for both (fused_fg_b_proj). Same math (K=128 BF16 GEMMs, FP32
+# accumulate; only the cuBLAS kernel choice may differ), 3 kernels fewer per KDA layer.
+KDA_EARLY_HANDBACK_ENV = "SGLANG_NVIDIA_MEGA_KDA_EARLY_HANDBACK"
+_KDA_EARLY_HANDBACK = os.environ.get(KDA_EARLY_HANDBACK_ENV, "0").strip() not in ("", "0")
+
+
+def _kda_static_verify_handback(forward_batch: Any) -> Optional[str]:
+    backend = getattr(forward_batch, "attn_backend", None)
+    lin = getattr(backend, "linear_attn_backend", backend)
+    pool = getattr(lin, "state_pool", None)
+    if pool is not None and bool(getattr(pool, "replayssm_request_ring", False)):
+        return "replayssm_request_ring(layer-level early handback)"
+    return None
+
+
 def _linear_attn_handback_reason(
     module: Any, router: Any, hidden_states: torch.Tensor, forward_batch: Any
 ) -> Optional[str]:
@@ -777,6 +797,10 @@ def _linear_attn_handback_reason(
         return "forward_mode=idle"
     if not forward_batch.forward_mode.is_target_verify():
         return "forward_mode!=target_verify"
+    if _KDA_EARLY_HANDBACK:
+        static_reason = _kda_static_verify_handback(forward_batch)
+        if static_reason is not None:
+            return static_reason
     if getattr(forward_batch, "ragged_verify_layout", None) is not None:
         return "ragged_verify_layout"
     if getattr(forward_batch, "spec_info", None) is None:
