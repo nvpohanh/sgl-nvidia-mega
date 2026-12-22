@@ -10,6 +10,7 @@ cuBLAS wins (for example ``kda_o_proj`` at M >= 17 on TP4 and TP8).
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
@@ -29,7 +30,10 @@ ROLE_DTYPES: Dict[str, str] = {
     "kda_qkvbfg": "bfloat16",
     "kda_o_proj": "bfloat16",
     "mla_q_b": "bfloat16",
+    "mla_o_proj": "bfloat16",
+    "indexer_wq_b": "bfloat16",
     "shared_gate_up": "bfloat16",
+    "shared_down": "bfloat16",
     "eh_proj": "bfloat16",
     "lm_head": "bfloat16",
     "router": "float32",
@@ -153,6 +157,50 @@ PLAN: Tuple[Entry, ...] = (
         preferred=False,
     ),
 )
+
+# PROVISIONAL TP4 (one tray) entries for per-rank shapes the calibrated plan lacks. The tactics
+# below are placeholders chosen by analogy with the calibrated TP2/TP8 neighbours, NOT measured:
+# replace them with the entries ``work/kbench/bench_tp4.py`` prints between
+# ``=== GEMM_PLAN_BEGIN ===`` / ``=== GEMM_PLAN_END ===`` (cold-L2 CUDA-graph timing on GB300),
+# then drop the env gate. Off unless SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP4_PROVISIONAL=1.
+# Note: the plan is keyed on (N, K) only, so one entry serves every role with that shape
+# (MLA q_b and the replicated indexer wq_b are both 4096 x 1536 at TP4; MLA o_proj at TP4 is
+# 4096 x 4096 like the TP2 eh_proj entry above, which already routes it to the TGV ladder).
+TP4_PROVISIONAL_ENV = "SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP4_PROVISIONAL"
+TP4_PROVISIONAL: Tuple[Entry, ...] = (
+    # TP4 KDA fused QKV + b/f/g projection (6416 x 4096); today: SGLang heuristic -> TGV ladder.
+    Entry(
+        "kda_qkvbfg",
+        (6416, 4096),
+        (_tgv(1, 8, 2), _tgv(9, 16, 18)),
+    ),
+    # TP4 MLA q_b (4096 x 1536) and replicated indexer wq_b (4096 x 1536); today: cuBLAS.
+    Entry(
+        "mla_q_b",
+        (4096, 1536),
+        (_tgv(1, 16, 5),),
+    ),
+    # TP4 shared expert gate_up (1024 x 4096); today: cuBLAS.
+    Entry(
+        "shared_gate_up",
+        (1024, 4096),
+        (_tgv(1, 16, 18),),
+    ),
+    # TP4 shared expert down (4096 x 512); today: cuBLAS.
+    Entry(
+        "shared_down",
+        (4096, 512),
+        (_tgv(1, 6, 2), _tgv(7, 16, 16)),
+    ),
+)
+
+
+def _provisional_enabled() -> bool:
+    return os.environ.get(TP4_PROVISIONAL_ENV, "0").strip().lower() in ("1", "true", "yes")
+
+
+if _provisional_enabled():
+    PLAN = PLAN + TP4_PROVISIONAL
 
 # Shape-indexed view for fast TGV dispatch overrides in SGLang BF16 GEMM paths.
 TGV_SHAPE_INDEX: Dict[Tuple[int, int], Tuple[Range, ...]] = {

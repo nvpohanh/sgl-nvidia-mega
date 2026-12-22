@@ -44,6 +44,7 @@ SGLANG_READS = {
         "_pick_tactic",
         "use_cutedsl_bf16_gemm",
     ),
+    "srt/layers/quantization/unquant.py": ("_bf16_low_m_autotune",),
     "kernels/ops/layernorm/fused_eh_norm.py": ("fused_eh_norm",),
     "srt/arg_groups/fields/exec_.py": (
         "enable_linear_replayssm_spec",
@@ -972,6 +973,42 @@ def _around_use_cutedsl_bf16_gemm(original, m: int, n: int, k: int) -> bool:
     return original(m, n, k)
 
 
+# Under CUDA-graph capture SGLang serves bias-free BF16 linears with M <= 16 through FlashInfer's
+# autotuned ``mm_bf16`` (``unquant._bf16_low_m_autotune``) *before* its TGV/cuBLAS dispatch, so
+# the plan above never sees those calls. With this env set, shapes the plan decides for (TGV or
+# forced cuBLAS at that M) skip the autotuned path and take the plan's kernel instead.
+GEMM_PLAN_OVER_AUTOTUNE_ENV = "SGLANG_NVIDIA_MEGA_GEMM_PLAN_OVER_AUTOTUNE"
+
+
+def _gemm_plan_over_autotune() -> bool:
+    import os
+
+    return os.environ.get(GEMM_PLAN_OVER_AUTOTUNE_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _around_bf16_low_m_autotune(
+    original,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    out: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    if (
+        "gemm_tgv" in _ACTIVE_SLOTS
+        and _GEMM_PLAN is not None
+        and x.dim() >= 1
+        and weight.dim() == 2
+    ):
+        m = x.numel() // max(1, int(x.shape[-1]))
+        if _GEMM_PLAN.tgv_decision(m, int(weight.shape[0]), int(weight.shape[1])) is not None:
+            return None
+    return original(x, weight, bias, out)
+
+
 def _around_pick_tactic(original, m: int, n: int, k: int) -> int:
     if "gemm_tgv" in _ACTIVE_SLOTS and _GEMM_PLAN is not None:
         tactic = _GEMM_PLAN.tgv_tactic(m, n, k)
@@ -1172,6 +1209,11 @@ def install_target_hooks(slots: frozenset[str]) -> None:
             "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head",
             _around_compute_lm_head,
         )
+        if _gemm_plan_over_autotune():
+            _register_once(
+                "sglang.srt.layers.quantization.unquant._bf16_low_m_autotune",
+                _around_bf16_low_m_autotune,
+            )
     _apply_registered_hooks()
 
 
