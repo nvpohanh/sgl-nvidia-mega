@@ -242,6 +242,13 @@ def _log_handback_once(slot: str, reason: str) -> None:
 #   SGLANG_NVIDIA_MEGA_L2_PREFETCH_POINTS  comma list of attn,ffn,oproj (default all)
 #   SGLANG_NVIDIA_MEGA_L2_PREFETCH_MAX_M   only forwards with <= this many rows (default 16)
 #   SGLANG_NVIDIA_MEGA_L2_PREFETCH_BULK    1 = cp.async.bulk.prefetch.L2 (default), 0 = per line
+#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER  legacy (default: the 16-CTA kernel above, ~250 GB/s) |
+#                                          ld | ldlast | pl2 | pl2last | bulk: the many-CTA issuer
+#                                          l2_prefetch.l2_stream_ranges (R2, kbench7)
+#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_CTAS    CTAs of the many-CTA issuer (default 0 = one per SM)
+#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_ATTN_OPROJ  1 = the KDA attn point also prefetches the KDA o_proj
+#                                          after qkvbfg (for when the oproj point cannot fire, e.g.
+#                                          SGLANG_NVIDIA_MEGA_KDA_EARLY_HANDBACK=1)
 L2_PREFETCH_ENV = "SGLANG_NVIDIA_MEGA_L2_PREFETCH"
 _PF_STATE: dict[str, Any] = {}
 _PF_PLANS: dict[tuple[int, str], list] = {}
@@ -265,7 +272,15 @@ def _pf_config() -> Optional[dict[str, Any]]:
         "points": frozenset(p.strip() for p in points.split(",") if p.strip()),
         "max_m": int(os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_MAX_M", "16")),
         "bulk": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_BULK", "1").strip() != "0",
+        "issuer": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER", "legacy").strip() or "legacy",
+        "ctas": int(os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_CTAS", "0") or 0),
+        "attn_oproj": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_ATTN_OPROJ", "0").strip()
+        not in ("", "0"),
     }
+    if cfg["issuer"] != "legacy" and cfg["issuer"] not in l2_prefetch.FAST_MODES:
+        logger.warning("NVIDIA megakernel: unknown SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER=%s, using legacy",
+                       cfg["issuer"])
+        cfg["issuer"] = "legacy"
     _PF_STATE["cfg"] = cfg
     if _is_rank0():
         logger.info("NVIDIA megakernel: GLM-5.3-Flash L2 weight prefetch on: %s", cfg)
@@ -282,8 +297,14 @@ def _pf_prefetcher(device: torch.device) -> Optional[Any]:
     from sgl_nvidia_mega.common import l2_prefetch
 
     cfg = _pf_config()
-    l2_prefetch.precompile(device.index if device.index is not None else torch.cuda.current_device())
-    pf = l2_prefetch.SideStreamPrefetcher(device, use_bulk=cfg["bulk"])
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if cfg["issuer"] == "legacy":
+        l2_prefetch.precompile(index)
+    else:
+        l2_prefetch.fast_precompile(index)
+    pf = l2_prefetch.SideStreamPrefetcher(
+        device, use_bulk=cfg["bulk"], issuer=cfg["issuer"], fast_ctas=cfg["ctas"]
+    )
     _PF_STATE["pf"] = pf
     return pf
 
@@ -302,8 +323,15 @@ def _pf_layer_weights(layer: Any, point: str) -> list:
         if getattr(layer, "is_linear_attn", False):
             fused = getattr(attn, "fused_qkvbfg_a_proj", None)
             if fused is not None:
-                return _pf_params(fused)
-            return _pf_params(getattr(attn, "qkv_proj", None)) + _pf_params(getattr(attn, "fused_bfg_a_proj", None))
+                tensors = _pf_params(fused)
+            else:
+                tensors = _pf_params(getattr(attn, "qkv_proj", None)) + _pf_params(
+                    getattr(attn, "fused_bfg_a_proj", None)
+                )
+            cfg = _pf_config() or {}
+            if cfg.get("attn_oproj"):
+                tensors += _pf_params(getattr(attn, "o_proj", None))
+            return tensors
         tensors = []
         for name in ("fused_qkv_a_proj_with_mqa", "q_a_proj", "kv_a_proj_with_mqa", "q_b_proj"):
             tensors += _pf_params(getattr(attn, name, None))
@@ -337,11 +365,20 @@ def _pf_issue(module: Any, point: str, num_rows: int) -> None:
     if ranges is None:
         from sgl_nvidia_mega.common import l2_prefetch
 
+        if cfg["issuer"] != "legacy" and torch.cuda.is_current_stream_capturing():
+            # The many-CTA issuer's range table is a device tensor: build it eagerly only
+            # (every graph capture is preceded by eager warm-up forwards of the same layers).
+            _record_invocation("l2_prefetch_skipped_capture")
+            return
         spans = l2_prefetch.unique_spans(_pf_layer_weights(module, point))
         if cfg["mode"] == "head":
             ranges = l2_prefetch.head_ranges(spans, cfg["budget"])
         else:
             ranges = l2_prefetch.strided_ranges(spans, cfg["budget"])
+        if cfg["issuer"] != "legacy":
+            ranges = l2_prefetch.FastPlan(ranges, torch.device("cuda", torch.cuda.current_device()))
+            if ranges.n == 0:
+                ranges = []
         _PF_PLANS[key] = ranges
     if not ranges:
         return

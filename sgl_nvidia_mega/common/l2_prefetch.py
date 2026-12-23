@@ -203,6 +203,165 @@ def prefetch(ranges: Sequence[Range], stream: Optional[torch.cuda.Stream] = None
         _launch_group(kernel, ranges[i:i + MAX_RANGES_PER_LAUNCH], stream.cuda_stream, use_bulk, max_ctas)
 
 
+# ---------------------------------------------------------------------------------------------
+# Fast many-CTA issuer (R2). The legacy kernel above issues from <= 16 CTAs and measured only
+# ~250 GB/s (kbench2 l2pf), far too slow to warm a 50 MB weight inside a ~10 us AR+mHC window.
+# ``l2_stream_ranges`` spreads the ranges over every SM:
+#   mode 0 "ld"      ld.global.nc.L1::no_allocate v4 loads, L2 evict_normal (data really moves;
+#                    8 x 16 B in flight per lane, 512 B per warp step); results are folded into a
+#                    register that is never stored (the condition is never true).
+#   mode 1 "ldlast"  same with L2::evict_last.
+#   mode 2 "pl2"     prefetch.global.L2 per 128 B line (fire and forget), evict_normal.
+#   mode 3 "pl2last" prefetch.global.L2::evict_last.
+#   mode 4 "bulk"    cp.async.bulk.prefetch.L2 in 4 KB chunks, one chunk per thread step.
+# Ranges come from a device table [n, 4] int64 (base, nbytes, period, seg), so one launch covers
+# any number of tensors and the launch is graph-capturable with stable arguments. Nothing is
+# written: every consumer result is bit-identical with the prefetch on or off.
+# ---------------------------------------------------------------------------------------------
+FAST_THREADS = 512
+FAST_MODES = {"ld": 0, "ldlast": 1, "pl2": 2, "pl2last": 3, "bulk": 4}
+FAST_SOURCE = r"""
+typedef unsigned long long u64;
+#define UNROLL 8
+extern "C" __global__ void __launch_bounds__(512) l2_stream_ranges(
+    const long long* __restrict__ table, int nranges, int mode, unsigned int* __restrict__ sink)
+{
+    const int lane = threadIdx.x & 31;
+    const u64 gwarp = ((u64)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const u64 nwarps = ((u64)gridDim.x * blockDim.x) >> 5;
+    const u64 gtid = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    const u64 nthr = (u64)gridDim.x * blockDim.x;
+    unsigned int acc = 0;
+    u64 pol;
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+    for (int r = 0; r < nranges; ++r) {
+        const u64 base = (u64)table[4 * r + 0];
+        const u64 n = (u64)table[4 * r + 1];
+        const u64 period = (u64)table[4 * r + 2];
+        u64 seg = (u64)table[4 * r + 3];
+        if (n == 0 || period == 0 || seg == 0) continue;
+        if (seg > n) seg = n;
+        if (seg > period) seg = period;
+        const u64 nseg = (n + period - 1) / period;
+        if (mode <= 1) {
+            // unit = 512 B (one warp step of 32 x 16 B)
+            const u64 upseg = (seg + 511) / 512;
+            const u64 nunits = nseg * upseg;
+            for (u64 u0 = gwarp; u0 < nunits; u0 += nwarps * UNROLL) {
+                unsigned int v[UNROLL][4];
+#pragma unroll
+                for (int j = 0; j < UNROLL; ++j) {
+                    v[j][0] = v[j][1] = v[j][2] = v[j][3] = 0u;
+                    const u64 u = u0 + (u64)j * nwarps;
+                    if (u < nunits) {
+                        const u64 s = u / upseg;
+                        const u64 within = (u - s * upseg) * 512 + (u64)lane * 16;
+                        u64 len = n - s * period;
+                        if (len > seg) len = seg;
+                        if (within + 16 <= len) {
+                            const u64 a = base + s * period + within;
+                            if (mode == 0) {
+                                asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                                             : "=r"(v[j][0]), "=r"(v[j][1]), "=r"(v[j][2]), "=r"(v[j][3]) : "l"(a));
+                            } else {
+                                asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                                             : "=r"(v[j][0]), "=r"(v[j][1]), "=r"(v[j][2]), "=r"(v[j][3]) : "l"(a), "l"(pol));
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < UNROLL; ++j) acc ^= v[j][0] ^ v[j][1] ^ v[j][2] ^ v[j][3];
+            }
+        } else if (mode <= 3) {
+            // unit = 128 B line, one per thread
+            const u64 lpseg = (seg + 127) / 128;
+            const u64 nunits = nseg * lpseg;
+            for (u64 u = gtid; u < nunits; u += nthr) {
+                const u64 s = u / lpseg;
+                const u64 within = (u - s * lpseg) * 128;
+                u64 len = n - s * period;
+                if (len > seg) len = seg;
+                if (within < len) {
+                    const u64 a = base + s * period + within;
+                    if (mode == 2) asm volatile("prefetch.global.L2 [%0];" :: "l"(a));
+                    else asm volatile("prefetch.global.L2::evict_last [%0];" :: "l"(a));
+                }
+            }
+        } else {
+            // unit = 4 KB chunk (or the segment, if shorter), one per thread
+            const u64 cpseg = (seg + 4095) / 4096;
+            const u64 nunits = nseg * cpseg;
+            for (u64 u = gtid; u < nunits; u += nthr) {
+                const u64 s = u / cpseg;
+                const u64 within = (u - s * cpseg) * 4096;
+                u64 len = n - s * period;
+                if (len > seg) len = seg;
+                if (within < len) {
+                    u64 sz = len - within;
+                    if (sz > 4096) sz = 4096;
+                    sz &= ~15ull;
+                    const u64 a = (base + s * period + within) & ~15ull;
+                    if (sz) asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(a), "r"((unsigned int)sz) : "memory");
+                }
+            }
+        }
+    }
+    if (acc == 0x9e3779b9u && sink != 0) sink[0] = acc;  // keeps the loads alive; never true in practice
+}
+"""
+
+
+@functools.lru_cache(maxsize=None)
+def _fast_kernel(device_index: int):
+    from sgl_nvidia_mega.common import jit
+
+    device = torch.device("cuda", device_index)
+    with torch.cuda.device(device):
+        torch.zeros(1, device=device)
+        major, minor = torch.cuda.get_device_capability(device)
+        cubin = jit.compile_source(FAST_SOURCE, "l2_stream_ranges", f"sm_{major}{minor}a", ("-std=c++17",))
+        return jit.load(cubin, "l2_stream_ranges", (FAST_THREADS, 1, 1), 0)
+
+
+def fast_precompile(device_index: Optional[int] = None) -> None:
+    _fast_kernel(torch.cuda.current_device() if device_index is None else device_index)
+
+
+class FastPlan:
+    """Device-resident range table for ``l2_stream_ranges`` (build eagerly, outside capture)."""
+
+    def __init__(self, ranges: Sequence[Range], device: torch.device):
+        rows = [[int(r.base), int(r.nbytes), int(r.period), int(r.seg)] for r in ranges
+                if r.nbytes > 0 and r.seg > 0]
+        self.n = len(rows)
+        self.nbytes = ranges_bytes(ranges)
+        self.table = torch.tensor(rows if rows else [[0, 0, 0, 0]], dtype=torch.int64, device=device)
+
+
+def fast_prefetch(plan: FastPlan, stream: Optional[torch.cuda.Stream] = None, mode: str = "ld",
+                  ctas: int = 0) -> None:
+    """Launch the many-CTA prefetch of ``plan`` on ``stream`` (no PDL). Graph-capturable."""
+    if plan.n == 0:
+        return
+    from sgl_nvidia_mega.common import jit
+
+    stream = stream if stream is not None else torch.cuda.current_stream()
+    dev = stream.device.index if stream.device.index is not None else torch.cuda.current_device()
+    kernel = _fast_kernel(dev)
+    if ctas <= 0:
+        ctas = torch.cuda.get_device_properties(dev).multi_processor_count
+    cu = jit.driver()
+    args = [ctypes.c_uint64(plan.table.data_ptr()), ctypes.c_int(plan.n),
+            ctypes.c_int(FAST_MODES[mode]), ctypes.c_uint64(0)]
+    params = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
+    jit.check(
+        cu.cuLaunchKernel(kernel.function, int(ctas), 1, 1, FAST_THREADS, 1, 1, 0,
+                          cu.CUstream(stream.cuda_stream), ctypes.addressof(params), 0),
+        "cuLaunchKernel(l2_stream_ranges)",
+    )
+
+
 class SideStreamPrefetcher:
     """Forks a side stream off the current stream, prefetches there, joins lazily.
 
@@ -212,10 +371,13 @@ class SideStreamPrefetcher:
     stream (call it before a CUDA-graph capture ends, e.g. at the end of every decoder layer;
     by then the prefetch kernels have long retired, so the join costs no time)."""
 
-    def __init__(self, device: torch.device, use_bulk: bool = True, max_ctas: int = 16):
+    def __init__(self, device: torch.device, use_bulk: bool = True, max_ctas: int = 16,
+                 issuer: str = "legacy", fast_ctas: int = 0):
         self.stream = torch.cuda.Stream(device=device)
         self.use_bulk = use_bulk
         self.max_ctas = max_ctas
+        self.issuer = issuer  # "legacy" (l2_prefetch_ranges) or a FAST_MODES key
+        self.fast_ctas = fast_ctas
         self.pending = False
         self.issued = 0
 
@@ -224,7 +386,10 @@ class SideStreamPrefetcher:
             return
         cur = torch.cuda.current_stream()
         self.stream.wait_stream(cur)
-        prefetch(ranges, self.stream, self.use_bulk, self.max_ctas)
+        if isinstance(ranges, FastPlan):
+            fast_prefetch(ranges, self.stream, self.issuer, self.fast_ctas)
+        else:
+            prefetch(ranges, self.stream, self.use_bulk, self.max_ctas)
         self.pending = True
         self.issued += 1
 
