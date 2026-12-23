@@ -1004,7 +1004,12 @@ def _around_bf16_low_m_autotune(
         and weight.dim() == 2
     ):
         m = x.numel() // max(1, int(x.shape[-1]))
-        if _GEMM_PLAN.tgv_decision(m, int(weight.shape[0]), int(weight.shape[1])) is not None:
+        n, k = int(weight.shape[0]), int(weight.shape[1])
+        fi_pref = getattr(_GEMM_PLAN, "fi_low_m_preferred", None)
+        # Measured (kbench2): FlashInfer beats every TGV tactic on these shapes at M <= 16.
+        if fi_pref is not None and fi_pref(n, k):
+            return original(x, weight, bias, out)
+        if _GEMM_PLAN.tgv_decision(m, n, k) is not None:
             return None
     return original(x, weight, bias, out)
 
@@ -1015,6 +1020,73 @@ def _around_pick_tactic(original, m: int, n: int, k: int) -> int:
         if tactic is not None:
             return tactic
     return original(m, n, k)
+
+
+# Route the BF16 lm_head GEMV the TGV plan serves (TP4 38720x4096, TP2 77440x4096 vocab shards)
+# through FlashInfer's autotuned cute-dsl ``mm_bf16`` under CUDA-graph capture, the kernel SGLang
+# already uses for every other bias-free M <= 16 BF16 linear. kbench2 (GB300, cold L2, graph):
+# TP4 M=1 44.25 us vs TGV tactic 1 47.17 us, M=6 44.46 vs 48.78; TP2 M=1 85.75 vs TGV 12 90.88,
+# M=6 88.11 vs 91.71. Precision is unchanged: both kernels accumulate in FP32 and write BF16
+# logits (the FP32-logits configs cast the same BF16 tensor afterwards, exactly as the TGV path
+# does); only the K-split / accumulation order differs. Shapes the plan does not route to TGV
+# (e.g. TP8's 19360-row shard on cuBLAS) are left alone, so their logits precision is untouched.
+LM_HEAD_FI_ENV = "SGLANG_NVIDIA_MEGA_LM_HEAD_FI"
+_LM_HEAD_FI_MAX_M = 16
+
+
+def _lm_head_fi_enabled() -> bool:
+    return os.environ.get(LM_HEAD_FI_ENV, "0").strip().lower() in ("1", "true", "yes")
+
+
+def _lm_head_fi_bf16(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    out: Optional[torch.Tensor],
+) -> Optional[torch.Tensor]:
+    """BF16 logits from FlashInfer mm_bf16 (autotuned, PDL), or None to fall through.
+
+    Mirrors ``sglang...unquant._bf16_low_m_autotune``: served only under graph capture (or a
+    prefill-graph scope); while FlashInfer is tuning, the call is profiled and None is returned
+    so the caller's kernel still produces the dummy-run output."""
+    try:
+        from sglang.srt.layers.quantization import unquant as _uq
+    except Exception:  # noqa: BLE001
+        return None
+    mm_bf16 = getattr(_uq, "_mm_bf16", None)
+    if mm_bf16 is None:
+        return None
+    if (
+        not hidden_states.is_cuda
+        or hidden_states.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or hidden_states.dim() != 2
+        or weight.dim() != 2
+        or not hidden_states.is_contiguous()
+        or not weight.is_contiguous()
+        or weight.requires_grad
+    ):
+        return None
+    m, k = int(hidden_states.shape[0]), int(hidden_states.shape[1])
+    n = int(weight.shape[0])
+    if m <= 0 or m > _LM_HEAD_FI_MAX_M or k % getattr(_uq, "_CUTE_DSL_BF16_CTA_K", 128) != 0:
+        return None
+    taken = bool(
+        torch.compiler.is_compiling()
+        or _uq.get_is_capture_mode()
+        or _uq.is_in_prefill_graph_scope()
+        or torch.cuda.is_current_stream_capturing()
+    )
+    tuner = getattr(_uq, "_flashinfer_autotuner", None)
+    if not taken:
+        if tuner is not None and getattr(tuner, "is_tuning_mode", False):
+            mm_bf16(hidden_states, weight.T, None, pdl=True, out=None, backend="cute-dsl")
+        return None
+    out_bf16 = (
+        out
+        if out is not None and out.dtype == torch.bfloat16 and tuple(out.shape) == (m, n)
+        else None
+    )
+    return mm_bf16(hidden_states, weight.T, None, pdl=True, out=out_bf16, backend="cute-dsl")
 
 
 def _around_compute_lm_head(
@@ -1046,6 +1118,38 @@ def _around_compute_lm_head(
                 getattr(self, "use_fp32_lm_head", False)
                 or getattr(self, "use_fp32_lm_head_output", False)
             )
+            if (
+                _lm_head_fi_enabled()
+                and hidden_states.dim() == 2
+                and lm_head.weight.dim() == 2
+                and _GEMM_PLAN.tgv_decision(
+                    int(hidden_states.shape[0]),
+                    int(lm_head.weight.shape[0]),
+                    int(hidden_states.shape[1]),
+                )
+                is True
+            ):
+                fi_logits = _lm_head_fi_bf16(hidden_states, lm_head.weight, out)
+                if fi_logits is not None:
+                    _record_invocation("gemm_lm_head_fi")
+                    if want_fp32:
+                        if (
+                            out is not None
+                            and out.dtype == torch.float32
+                            and out.shape == fi_logits.shape
+                        ):
+                            out.copy_(fi_logits)
+                            return out
+                        return fi_logits.to(torch.float32)
+                    if (
+                        out is not None
+                        and out.dtype == torch.bfloat16
+                        and out.shape == fi_logits.shape
+                        and out.data_ptr() != fi_logits.data_ptr()
+                    ):
+                        out.copy_(fi_logits)
+                        return out
+                    return fi_logits
             tgv_logits = compute_lm_head_with_tgv(
                 hidden_states,
                 lm_head.weight,
