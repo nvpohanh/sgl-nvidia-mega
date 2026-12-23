@@ -675,3 +675,62 @@ def routing_weight(scale, score, total):
         "div.approx.ftz.f32 q,n,d; cvt.rn.bf16.f32 h,q; cvt.f32.bf16 $0,h; }"
     )
     return code, "=f,f,f,f", (Float32(scale), Float32(score), Float32(total))
+
+
+# ---------------------------------------------------------------------------- opt/moe-engine additions
+
+
+@ptx_op()
+def prefetch_tensormap(tmap):
+    """Pull the TMA descriptor into the descriptor cache before its first use."""
+    return "prefetch.tensormap [$0];", "l", (Int64(tmap),)
+
+
+@ptx_op(Uint64)
+def globaltimer():
+    return "mov.u64 $0, %globaltimer;", "=l", ()
+
+
+@ptx_op(Uint32)
+def smid():
+    return "mov.u32 $0, %smid;", "=r", ()
+
+
+@ptx_op()
+def st_global_u64(address, value):
+    return "st.global.u64 [$0], $1;", "l,l", (Int64(address), Uint64(value))
+
+
+@ptx_op()
+def st_global_b8(address, value):
+    return "st.global.b8 [$0], $1;", "l,r", (Int64(address), Uint32(value))
+
+
+@ptx_op((Uint32, Uint32, Uint32, Uint32))
+def ld_cg_v4_u32_pred(address, pred):
+    """ld.global.cg.v4.u32 under a predicate; zeros when pred == 0 (no access)."""
+    code = (
+        "{ .reg .pred p; setp.ne.b32 p, $5, 0; "
+        "mov.u32 $0, 0; mov.u32 $1, 0; mov.u32 $2, 0; mov.u32 $3, 0; "
+        "@p ld.global.cg.v4.u32 {$0, $1, $2, $3}, [$4]; }"
+    )
+    return code, "=r,=r,=r,=r,l,r", (Int64(address), Int32(pred))
+
+
+@ptx_op(Float32)
+def ld_cg_f32_pred(address, pred):
+    code = (
+        "{ .reg .pred p; setp.ne.b32 p, $2, 0; mov.f32 $0, 0f00000000; "
+        "@p ld.global.cg.f32 $0, [$1]; }"
+    )
+    return code, "=f,l,r", (Int64(address), Int32(pred))
+
+
+@ptx_op((Uint32, Uint32, Uint32, Uint32))
+def ld_shared_v4_u32(addr):
+    return "ld.shared.v4.u32 {$0, $1, $2, $3}, [$4];", "=r,=r,=r,=r,r", (Int32(addr),)
+
+
+@ptx_op()
+def st_shared_v2(addr, a, b):
+    return "st.shared.v2.u32 [$0], {$1, $2};", "r,r,r", (Int32(addr), Uint32(a), Uint32(b))
