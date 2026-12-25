@@ -104,6 +104,9 @@ MOE_FP_ENV = "SGLANG_NVIDIA_MEGA_MOE_FP"
 MOE_BAL_ENV = "SGLANG_NVIDIA_MEGA_MOE_BAL"
 MOE_DEPTH_ENV = "SGLANG_NVIDIA_MEGA_MOE_DEPTH"  # ring depth of every cluster: 0 (4) | 2 | 3
 MOE_FP_MAX_M = 8  # engine_flash.FP_MAX_ROWS
+# H43 (default off): FQ x loads + NVFP4 staging before griddepcontrol.wait on the pre-routed FQ+FP engine;
+# the standalone route kernel then triggers its dependents only after its own wait (x complete).
+MOE_XPRE_ENV = "SGLANG_NVIDIA_MEGA_MOE_XPRE"
 
 
 def _env_choice(name: str, allowed: Tuple[int, ...]) -> int:
@@ -290,6 +293,7 @@ class MegaMoeFlashRuntime:
         self.fast_pack = _env_flag(MOE_FP_ENV)
         self.bal = _env_choice(MOE_BAL_ENV, (0, 1, 2, 3))
         self.depth = _env_choice(MOE_DEPTH_ENV, (0, 2, 3))
+        self.xpre = _env_flag(MOE_XPRE_ENV) and self.fuse_quant and self.fast_pack
         dev_idx = (
             device.index if device.index is not None else torch.cuda.current_device()
         )
@@ -306,8 +310,8 @@ class MegaMoeFlashRuntime:
         self._route_cache: Dict[Tuple[bool, bool], object] = {}
         self._fin_cache: Dict[bool, object] = {}
 
-    def _get_route(self, logits_bf16: bool, bias_bf16: bool):
-        key = (bool(logits_bf16), bool(bias_bf16))
+    def _get_route(self, logits_bf16: bool, bias_bf16: bool, trigger_after_wait: bool = False):
+        key = (bool(logits_bf16), bool(bias_bf16), bool(trigger_after_wait))
         fn = self._route_cache.get(key)
         if fn is None:
             if torch.cuda.is_current_stream_capturing():
@@ -327,6 +331,7 @@ class MegaMoeFlashRuntime:
                     multi_cta=True,
                     logits_bf16=key[0],
                     bias_bf16=key[1],
+                    trigger_after_wait=key[2],
                 ),
                 z,
                 z,
@@ -376,11 +381,13 @@ class MegaMoeFlashRuntime:
         fuse_quant: bool = False,
         early: Optional[bool] = None,
         fast_pack: bool = False,
+        xpre: bool = False,
     ):
         if early is None:
             early = self.early
         if fused_route:
             fast_pack = False
+        xpre = bool(xpre) and bool(fuse_quant) and bool(fast_pack) and not fused_route
         key = (
             int(inter),
             int(q_acc),
@@ -393,6 +400,7 @@ class MegaMoeFlashRuntime:
             bool(fast_pack),
             int(self.bal),
             int(self.depth),
+            bool(xpre),
         )
         fn = self._engine_cache.get(key)
         if fn is None:
@@ -421,6 +429,7 @@ class MegaMoeFlashRuntime:
                     fast_pack=key[8],
                     bal=key[9],
                     depth=key[10],
+                    xpre=key[11],
                 ),
                 z,
                 z,
@@ -465,6 +474,8 @@ class MegaMoeFlashRuntime:
                 self._get_engine(inter, qa, swiglu_limit, False, False, False, True)
                 if self.fast_pack:
                     self._get_engine(inter, qa, swiglu_limit, False, False, False, True, None, True)
+                    if self.xpre:
+                        self._get_engine(inter, qa, swiglu_limit, False, False, False, True, None, True, True)
         # Routing + fused_route=True engines (for M <= fused_route_max_m), one per q_acc the
         # fused range can pick (TP4: q_acc 1 for M <= 6, 2 above; TP8: 1 for M <= 8).
         fused_qas = sorted(
@@ -473,6 +484,8 @@ class MegaMoeFlashRuntime:
         for lb in logits_bf16_modes:
             for bb in bias_bf16_modes:
                 self._get_route(lb, bb)
+                if self.xpre:
+                    self._get_route(lb, bb, True)
                 for qa in fused_qas:
                     self._get_engine(inter, qa, swiglu_limit, True, lb, bb)
                     if self.fuse_quant:
@@ -563,7 +576,8 @@ class MegaMoeFlashRuntime:
                 wt_ptr = Int64(bias_c.data_ptr())
             else:
                 # PDL-overlapped standalone MoeRouteTop8_Flash
-                r_fn = self._get_route(lb, bb)
+                xp = self.xpre and fq and fp
+                r_fn = self._get_route(lb, bb, xp)
                 r_fn(
                     Int64(logits_c.data_ptr()),
                     Int64(bias_c.data_ptr()),
@@ -573,7 +587,7 @@ class MegaMoeFlashRuntime:
                     Int32(m),
                     cstr,
                 )
-                eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp)
+                eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp)
                 if self.union_stats is not None:
                     self.union_stats.record(self.ids_buf, m)
                 id_ptr = Int64(self.ids_buf.data_ptr())

@@ -188,6 +188,7 @@ class Nvfp4MoeSmallM_Flash:
         fast_pack: bool = False,
         bal: int = 0,
         depth: int = 0,
+        xpre: bool = False,
     ):
         if inter % 64 != 0 or inter <= 0:
             raise ValueError(f"inter must be positive multiple of 64, got {inter}")
@@ -226,6 +227,13 @@ class Nvfp4MoeSmallM_Flash:
         #              cluster uses min(depth, bal depth).
         if fast_pack and fused_route:
             raise ValueError("fast_pack requires pre-routed ids (fused_route=False)")
+        # H43 xpre: the FQ x loads + NVFP4 staging run BEFORE griddepcontrol.wait (they read only x and
+        # the static global scale, not the routing). Legal only when x is complete at launch, i.e. the
+        # predecessor (MoeRouteTop8_Flash with trigger_after_wait=True) triggers launch_dependents only
+        # after its own griddepcontrol.wait (router GEMM, and hence the AR that wrote x, complete).
+        if xpre and not (fuse_quant and fast_pack and not fused_route):
+            raise ValueError("xpre requires fuse_quant and fast_pack on a pre-routed engine")
+        self.xpre = bool(xpre)
         if bal not in (0, 1, 2, 3):
             raise ValueError(f"bal must be 0, 1 (auto), 2 or 3, got {bal}")
         self.fast_pack = bool(fast_pack)
@@ -253,6 +261,7 @@ class Nvfp4MoeSmallM_Flash:
             "fast_pack": self.fast_pack,
             "bal": self.bal,
             "depth": self.depth,
+            "xpre": self.xpre,
             "trace": self.trace_addr != 0,
         }
 
@@ -1349,14 +1358,30 @@ class Nvfp4MoeSmallM_Flash:
             if tid == 0:
                 self.tr(1)
 
+        # Fused quantization: issue this thread's BF16 loads now so they fly during pack
+        # (H43 xpre: before griddepcontrol.wait, and quantize/stage them before it too).
+        xq = []
+        gsv = Float32(0.0)
+        if cutlass.const_expr(self.xpre):
+            et_q = tid - 64
+            isq = Int32((warp >= 2) & (warp <= 5))
+            gsv = P.ld_cg_f32_pred(x_sf, isq)
+            nq = rows * (K_CTA // 16)
+            for sidx in cutlass.range_constexpr(XST_BLOCKS_PER_THREAD):
+                b = et_q + 128 * sidx
+                ok = isq & Int32(b < nq) & Int32(rows <= XST_ROWS)
+                src = x_fp4 + Int64((b >> 6) * HIDDEN + crank * K_CTA + (b & 63) * 16) * 2
+                lo = P.ld_cg_v4_u32_pred(src, ok)
+                hi = P.ld_cg_v4_u32_pred(src + 16, ok)
+                xq.append((lo, hi, ok, b))
+            if (warp >= 2) & (warp <= 5):
+                self.stage_quant(xq, gsv, base, crank, tid - 64, lane)
+
         P.pdl_wait()
         if cutlass.const_expr(self.trace_addr != 0):
             if tid == 0:
                 self.tr(2)
-        # Fused quantization: issue this thread's BF16 loads now so they fly during pack.
-        xq = []
-        gsv = Float32(0.0)
-        if cutlass.const_expr(self.fuse_quant):
+        if cutlass.const_expr(self.fuse_quant and not self.xpre):
             et_q = tid - 64
             isq = Int32((warp >= 2) & (warp <= 5))
             gsv = P.ld_cg_f32_pred(x_sf, isq)
@@ -1377,7 +1402,7 @@ class Nvfp4MoeSmallM_Flash:
                         self.tr(3)
                 cute.arch.barrier_arrive(barrier_id=FP_BAR, number_of_threads=THREADS)
             else:
-                if cutlass.const_expr(self.fuse_quant):
+                if cutlass.const_expr(self.fuse_quant and not self.xpre):
                     if (warp >= 2) & (warp <= 5):
                         self.stage_quant(xq, gsv, base, crank, tid - 64, lane)
                 cute.arch.barrier(barrier_id=FP_BAR, number_of_threads=THREADS)
