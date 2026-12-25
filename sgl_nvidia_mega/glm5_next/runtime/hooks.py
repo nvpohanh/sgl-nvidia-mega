@@ -1001,6 +1001,7 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
 _KDA_PERSIST_GCHECK = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_GCHECK", "0").strip() not in ("", "0")
 _KDA_GCHECK_STATS: dict[int, Any] = {}
 _KDA_GCHECK_LAST = [0.0]
+_KDA_GCHECK_THREAD: list = []
 
 
 def _kda_persist_gcheck(module: Any, kp: Any, x: torch.Tensor, ops: dict, forward_batch: Any) -> torch.Tensor:
@@ -1031,7 +1032,7 @@ def _kda_persist_gcheck(module: Any, kp: Any, x: torch.Tensor, ops: dict, forwar
         return y  # the stats buffer must exist before capture (a captured zero-fill would reset it every replay)
     if st is None:
         st = _KDA_GCHECK_STATS[id(module)] = torch.zeros(9, dtype=torch.float64, device=x.device)
-        st.layer_idx = getattr(module, "layer_idx", "?")
+        _kda_gcheck_start_reporter(x.device)
 
     def rel(a_, b_):
         a_, b_ = a_.double(), b_.double()
@@ -1047,13 +1048,38 @@ def _kda_persist_gcheck(module: Any, kp: Any, x: torch.Tensor, ops: dict, forwar
     return y
 
 
-def _kda_gcheck_report() -> None:
+def _kda_gcheck_start_reporter(device: torch.device) -> None:
+    """Decode (and piecewise prefill) run as CUDA graphs, so no eager forward reads the stats: a daemon thread
+    copies them on its own stream every 20 s (a racy read of monitoring counters, harmless)."""
+    import threading
     import time as _time
 
-    if not _KDA_GCHECK_STATS or _time.time() - _KDA_GCHECK_LAST[0] < 20.0:
+    if _KDA_GCHECK_THREAD:
         return
-    _KDA_GCHECK_LAST[0] = _time.time()
-    tab = torch.stack(list(_KDA_GCHECK_STATS.values())).cpu()
+    _KDA_GCHECK_THREAD.append(True)
+
+    def loop():
+        torch.cuda.set_device(device)
+        side = torch.cuda.Stream(device)
+        while True:
+            _time.sleep(20.0)
+            try:
+                with torch.cuda.stream(side):
+                    _kda_gcheck_report(force=True)
+            except Exception as e:  # noqa: BLE001
+                logger.info("NVIDIA megakernel: kda_persist gcheck reporter: %r", e)
+
+    threading.Thread(target=loop, name="kda-gcheck", daemon=True).start()
+
+
+def _kda_gcheck_report(force: bool = False) -> None:
+    import time as _time
+
+    if not _KDA_GCHECK_STATS or (not force and _time.time() - _KDA_GCHECK_LAST[0] < 20.0):
+        return
+    if not force:
+        _KDA_GCHECK_LAST[0] = _time.time()
+    tab = torch.stack([t.clone() for t in list(_KDA_GCHECK_STATS.values())]).cpu()
     n = tab[:, 0]
     if float(n.sum()) == 0:
         return
