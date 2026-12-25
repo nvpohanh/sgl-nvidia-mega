@@ -967,8 +967,7 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
         cp_sequence_to_interleave_order,
     )
 
-    backend = getattr(forward_batch, "attn_backend", None)
-    lin = getattr(backend, "linear_attn_backend", backend)
+    lin = _kda_linear_backend(forward_batch)
     gathered_rows = hidden_states.shape[0]
     x = cp_interleave_to_sequence_order(hidden_states, forward_batch)
     ops, reason = _kda_persist_operands(lin, module.attn, forward_batch, int(x.shape[0]))
@@ -1028,10 +1027,23 @@ def _kda_persist_check(module: Any, kp: Any, x: torch.Tensor, ops: dict, forward
                 getattr(module, "layer_idx", "?"), T, " ".join(f"{k}={v:.3g}" if isinstance(v, float) else f"{k}={v}" for k, v in stats.items()))
 
 
+def _kda_linear_backend(forward_batch: Any):
+    """The KDA (linear-attention) backend this forward dispatches to: RadixLinearAttention calls
+    forward_context.get_attn_backend(), which can differ from forward_batch.attn_backend."""
+    backend = None
+    try:
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        backend = get_attn_backend()
+    except Exception:  # noqa: BLE001
+        backend = None
+    if backend is None:
+        backend = getattr(forward_batch, "attn_backend", None)
+    return getattr(backend, "linear_attn_backend", backend)
+
+
 def lin_qsl(forward_batch: Any):
-    backend = getattr(forward_batch, "attn_backend", None)
-    lin = getattr(backend, "linear_attn_backend", backend)
-    return lin.forward_metadata.query_start_loc
+    return _kda_linear_backend(forward_batch).forward_metadata.query_start_loc
 
 
 def _kda_verify_handback_reason(
