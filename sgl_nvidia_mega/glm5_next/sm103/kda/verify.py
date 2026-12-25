@@ -42,6 +42,38 @@ def decode_conv_weight(weight: torch.Tensor) -> torch.Tensor:
     return w.view(3, -1, width).transpose(1, 2).contiguous().float()
 
 
+# H31 (work/notes/h31-rowcost.md): B >= 2 verify schedules measured on GB300 in a PDL chain
+# (FI qkvbfg GEMM -> KDA -> FI o_proj, kb-h31 bench_kda.py). Opt-in with
+# SGLANG_NVIDIA_MEGA_KDA_BATCH_SCHED=1; B=1 keeps the calibrated schedule below. Explicit
+# per-B override for A/B: SGLANG_NVIDIA_MEGA_KDA_SCHED="2=0,8,0,4,0,1;3=..." (heads 16 only).
+# Schedule = (early, lanes, occ, C, evict, trigger); every entry is bit-exact to the stock one
+# (same per-row math and reduction order; only the CTA split and launch bounds differ).
+KDA_BATCH_SCHED_ENV = "SGLANG_NVIDIA_MEGA_KDA_BATCH_SCHED"
+KDA_SCHED_ENV = "SGLANG_NVIDIA_MEGA_KDA_SCHED"
+_H31_BATCH_SCHED = {
+    # TP4 B=2 (128 CTAs): no occupancy-2 register cap, one CTA per SM. kb-h31 v3, chain us/layer
+    # T=6 28.81 -> 24.21, T=5 27.44 -> 22.93 (B=1 22.9 / 21.2); core 13.85 -> 10.91.
+    (16, 2): (0, 8, 1, 4),
+    # TP4 B=3 keeps (0, 8, 2, 4): every 1-CTA-per-SM split measured slower in the chain
+    # (C=4 occ 1: 192 CTAs > 152 SMs; C=3: 48 three-CTA clusters do not co-schedule; C=2: the
+    # 64-row CTAs crowd the qkvbfg GEMM and are not bitwise at B=3).
+}
+
+
+@cache
+def _sched_overrides():
+    import os
+
+    table = {}
+    if os.environ.get(KDA_BATCH_SCHED_ENV, "0").strip().lower() in ("1", "true", "yes"):
+        table.update(_H31_BATCH_SCHED)
+    raw = os.environ.get(KDA_SCHED_ENV, "").strip()
+    for tok in filter(None, (t.strip() for t in raw.split(";"))):
+        b, vals = tok.split("=", 1)
+        table[(16, int(b))] = tuple(int(v) for v in vals.split(","))
+    return table
+
+
 def select_verify_schedule(
     heads: int,
     requests: int,
@@ -62,6 +94,10 @@ def select_verify_schedule(
     """
     if queries < 2 or queries > 16 or requests < 1:
         return None
+    if queries <= 8:
+        forced = _sched_overrides().get((heads, requests))
+        if forced is not None:
+            return forced
     occ_multi = 1 if queries > 8 else 2
     if heads == 8:  # TP8
         if requests == 1:

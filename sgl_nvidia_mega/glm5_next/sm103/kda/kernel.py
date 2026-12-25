@@ -178,7 +178,9 @@ class KdaClusterSplit:
         assert not self.ring_rows_arg or replayssm
         assert not self.fold_gate_proj or (replayssm and tokens <= 8)
 
-        early, lanes, self.occupancy, cluster, evict = (*schedule, 0, 0)[:5]
+        # schedule = (early, lanes, occ, C[, evict[, trigger]]); trigger 0 = PDL dependents at
+        # entry only at B=1 (default), 1 = at entry for every B, 2 = never at entry.
+        early, lanes, self.occupancy, cluster, evict, trigger = (*schedule, 0, 0, 0)[:6]
         self.early = bool(early)
         self.staged = early >= 2
         if replayssm:
@@ -188,15 +190,21 @@ class KdaClusterSplit:
         assert gate_mode != 2 or not (early or cluster)
         assert tokens == 1 or not (self.staged or gate_mode == 2 or cluster == 16)
 
-        self.trigger_at_entry = batch == 1
+        self.trigger_at_entry = batch == 1 if not trigger else trigger == 1
         self.cluster = cluster or (8 if batch == 1 else 4)
-        if self.cluster not in (2, 4, 8):
+        if self.cluster not in (2, 3, 4, 8):
             raise ValueError(
-                f"KdaClusterSplit requires cluster in (2, 4, 8); got {self.cluster} "
+                f"KdaClusterSplit requires cluster in (2, 3, 4, 8); got {self.cluster} "
                 "(use kda_decode_mtp + fused o_norm for C=1)"
             )
+        # C=3 (H31: TP4 B=3 -> 3 x 16 x 3 = 144 CTAs, one per SM): ragged split of the 128
+        # value rows into 48 + 48 + 32; rows past 128 are computed on clamped operands and
+        # never stored or sent, so every written value is the C=4 one bit for bit.
+        self.ragged = self.cluster == 3
+        if self.ragged:
+            assert replayssm and tokens > 1 and gate_mode == 0 and not early
         self.lanes_per_row = lanes or (8 if batch <= 4 else 16)
-        self.rows = 128 // self.cluster
+        self.rows = 48 if self.ragged else 128 // self.cluster
         self.groups = 128 // self.lanes_per_row
         self.passes = (self.rows + self.groups - 1) // self.groups
         self.wave = min(4, self.passes) if self.staged else self.passes
@@ -208,6 +216,7 @@ class KdaClusterSplit:
         # Token-owned prologue when T == cluster in ReplaySSM verify: each CTA p
         # convolves, activates, normalizes token p's q/k and multicasts via DSMEM.
         self.owned_tokens = replayssm and tokens == self.cluster
+        assert not (self.ragged and self.owned_tokens)
         assert not (self.fold_gate_proj and self.owned_tokens)
         if self.owned_tokens and not _OWNED_LOGGED:
             _OWNED_LOGGED.append(True)
@@ -270,6 +279,9 @@ class KdaClusterSplit:
             dim: cutlass.Constexpr = self.heads * 128
             value_base, qk_channel = partition * self.rows, head * 128 + thread
             value_channel = head * 128 + value_base + thread
+            v_ok = thread < self.rows
+            if cutlass.const_expr(self.ragged):
+                v_ok = v_ok & (value_base + thread < 128)
 
             smem = cutlass.utils.SmemAllocator()
             shared_q, shared_k, shared_decay, shared_v, shared_o, reductions = (
@@ -319,7 +331,10 @@ class KdaClusterSplit:
                         copy_g2s(staged.iterator, src, size, state_barrier, **policy)
                 for p in cutlass.range_constexpr(0 if self.staged else self.passes):
                     row = p * self.groups + group
-                    if row < self.rows:
+                    row_ok = row < self.rows
+                    if cutlass.const_expr(self.ragged):
+                        row_ok = row_ok & (value_base + row < 128)
+                    if row_ok:
                         for j in cutlass.range_constexpr(self.chunks):
                             column = 4 * (group_lane + self.lanes_per_row * j)
                             values = load_f32x4(state_row(row, column))
@@ -330,7 +345,7 @@ class KdaClusterSplit:
                 accum = zeros(3 * T, Float32)
                 for s in cutlass.range_constexpr(3):
                     channel = value_channel if s == 2 else qk_channel
-                    if (s != 2) | (thread < self.rows):
+                    if (s != 2) | v_ok:
                         for t in cutlass.range_constexpr(3):
                             taps[s, t] = conv_page[s * dim + channel, offset + t]
                         for t in cutlass.range_constexpr(4):
@@ -376,7 +391,7 @@ class KdaClusterSplit:
                         )
                         inputs[3 * t + 2] = BFloat16(0)
                         if cutlass.const_expr(t == T - 1):  # noqa: SIM102
-                            if thread < self.rows:
+                            if v_ok:
                                 for u in cutlass.range_constexpr(T):
                                     channel = 2 * dim + value_channel
                                     inputs[3 * u + 2] = x[advance(token, u), channel]
@@ -446,17 +461,13 @@ class KdaClusterSplit:
                                 )
                                 if thread == 0:
                                     args[22][Int64(ring_slot), head, t] = betas[t]
-                            if thread < self.rows:
+                            if v_ok:
                                 args[19][
                                     Int64(ring_slot), head, t, value_base + thread
                                 ] = BFloat16(v)
                             for section in cutlass.range_constexpr(3):
                                 channel = value_channel if section == 2 else qk_channel
-                                writer = (
-                                    thread < self.rows
-                                    if section == 2
-                                    else partition == 0
-                                )
+                                writer = v_ok if section == 2 else partition == 0
                                 if writer:
                                     for i in cutlass.range_constexpr(3):
                                         index = t + i + 1
@@ -545,6 +556,8 @@ class KdaClusterSplit:
                         for p in cutlass.range_constexpr(start, stop):
                             row = p * self.groups + group
                             send = (row < self.rows) & (group_lane == 0)
+                            if cutlass.const_expr(self.ragged):
+                                send = send & (value_base + row < 128)
                             if cutlass.const_expr(T > 1):
                                 position = self.output_position(value_base + row)
                                 dst = advance(shared_o.iterator, 128 * t) + position
@@ -827,7 +840,7 @@ class KdaClusterSplit:
                 features = [
                     16 * (i // 2) + group + 8 * (i % 2) for i in range(rows // 8)
                 ]
-                dt = [dt_bias[head * 128 + value_base + f] for f in features]
+                dt = [dt_bias[head * 128 + self.wrap(value_base + f)] for f in features]
             for r in cutlass.range_constexpr(per if self.tokens == 1 else 0):
                 if feature + 32 * r < rows:
                     dt[r] = dt_bias[head * 128 + value_base + 32 * r + feature]
@@ -848,16 +861,20 @@ class KdaClusterSplit:
             else:
                 for tile in cutlass.range_constexpr(tiles):
                     row = head * 128 + value_base + 16 * tile + group
+                    row_hi = row + 8
+                    if cutlass.const_expr(self.ragged):
+                        row = head * 128 + self.wrap(value_base + 16 * tile + group)
+                        row_hi = head * 128 + self.wrap(value_base + 16 * tile + group + 8)
                     for chunk in cutlass.range_constexpr(4 if wide else 8):
                         if cutlass.const_expr(wide):
                             col = 32 * chunk + 8 * quarter
                             low = load_weight_bf16x8(at(weight, row, col))
-                            high = load_weight_bf16x8(at(weight, row + 8, col))
+                            high = load_weight_bf16x8(at(weight, row_hi, col))
                             self.split_pairs(wr, tile, chunk, low, high)
                         else:
                             col = 16 * chunk + 4 * quarter
                             low = load_bf16x4(at(weight, row, col))
-                            high = load_bf16x4(at(weight, row + 8, col))
+                            high = load_bf16x4(at(weight, row_hi, col))
                             wr[tile, chunk, 0], wr[tile, chunk, 2] = low
                             wr[tile, chunk, 1], wr[tile, chunk, 3] = high
             cute.arch.griddepcontrol_wait()
@@ -1002,7 +1019,10 @@ class KdaClusterSplit:
                 token = token_base + 2 * quarter + column
                 offset = token * 128 + value_base + features[i]
                 pointer = shared_decay.iterator + offset
-                if token < self.tokens:
+                live = token < self.tokens
+                if cutlass.const_expr(self.ragged):
+                    live = live & (value_base + features[i] < 128)
+                if live:
                     if cutlass.const_expr(self.replayssm):
                         ring_slot = (
                             args[17][request]
@@ -1016,6 +1036,10 @@ class KdaClusterSplit:
                         ] = log_decay
                     for rank in cutlass.range_constexpr(self.cluster):
                         store_async_dsmem(pointer, decay, barrier, rank)
+
+    def wrap(self, row):
+        """C=3: value row index clamped into the head (rows >= 128 are padding)."""
+        return row & 127 if self.ragged else row
 
     @staticmethod
     def split_pairs(wr, tile, chunk, low, high):
