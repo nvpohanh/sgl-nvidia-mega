@@ -196,6 +196,8 @@ _MHC_LAYER_STATES: dict[int, Any] = {}
 _KDA_ROUTERS: dict[int, Any] = {}
 _KDA_CLUSTER_INPUTS: dict[int, tuple[Any, torch.Tensor, torch.Tensor]] = {}
 _KDA_CLUSTER_CONSUMED: set[int] = set()
+# H33: persistent KDA half-layer kernels (SGLANG_NVIDIA_MEGA_KDA_PERSIST=1), id(linear-attn module) -> KdaPersistLayer
+_KDA_PERSIST: dict[int, Any] = {}
 _DRAFT_ROWSELECT_BOUNDARIES: set[int] = set()
 _GEMM_PLAN: Optional[Any] = None
 
@@ -239,6 +241,10 @@ def register_kda_router(linear_attn_module: Any, router: Any) -> None:
     _KDA_ROUTERS[id(linear_attn_module)] = router
 
 
+def register_kda_persist(linear_attn_module: Any, layer: Any) -> None:
+    _KDA_PERSIST[id(linear_attn_module)] = layer
+
+
 def register_draft_rowselect_boundary(attn_boundary: Any) -> None:
     _DRAFT_ROWSELECT_BOUNDARIES.add(id(attn_boundary))
 
@@ -266,6 +272,7 @@ def reset_runtime_state() -> None:
     _KDA_ROUTERS.clear()
     _KDA_CLUSTER_INPUTS.clear()
     _KDA_CLUSTER_CONSUMED.clear()
+    _KDA_PERSIST.clear()
     _DRAFT_ROWSELECT_BOUNDARIES.clear()
     _DEFERRED_FFN = None
     _GEMM_PLAN = None
@@ -835,6 +842,12 @@ def _around_glm5_next_linear_attn_forward(
         _log_handback_once("kda_cluster", reason)
         return original(self, hidden_states, forward_batch, **kwargs)
 
+    kp = _KDA_PERSIST.get(id(self))
+    if kp is not None:
+        out = _kda_persist_forward(self, kp, hidden_states, forward_batch)
+        if out is not None:
+            return out
+
     from sglang.srt.layers.cp.interleave import (
         cp_interleave_to_sequence_order,
         cp_sequence_to_interleave_order,
@@ -884,6 +897,141 @@ def _around_glm5_next_linear_attn_forward(
     return cp_sequence_to_interleave_order(
         self.o_proj(core_attn_out)[0], forward_batch, gathered_rows
     )
+
+
+_KDA_PERSIST_KEEP_PF = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_KEEP_PF", "0").strip() not in ("", "0")
+# SGLANG_NVIDIA_MEGA_KDA_PERSIST_CHECK=N: eager calls only, the first N per layer also run the separate-kernel
+# path on the same inputs and log the differences (Y, ring rows, conv window); the served result is the persistent one.
+_KDA_PERSIST_CHECK = int(os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_CHECK", "0").strip() or 0)
+_KDA_PERSIST_CHECKED: dict[int, int] = {}
+
+
+def _kda_persist_takes(linear_attn_module: Any, num_rows: int) -> bool:
+    """Whether the persistent KDA kernel will serve this layer's verify (batch 1, 5 or 6 rows)."""
+    if _KDA_PERSIST_KEEP_PF or linear_attn_module is None or not _KDA_PERSIST:
+        return False
+    return id(linear_attn_module) in _KDA_PERSIST and num_rows in (5, 6)
+
+
+def _kda_persist_operands(lin: Any, layer: Any, forward_batch: Any, seq_len: int):
+    """(operands dict, None) for the persistent kernel, or (None, handback reason)."""
+    from sglang.srt.layers.attention.linear.utils import (
+        select_verify_intermediate_state_indices,
+    )
+
+    fm = getattr(lin, "forward_metadata", None)
+    if fm is None or getattr(fm, "query_start_loc", None) is None:
+        return None, "persist:no_forward_metadata"
+    if int(fm.query_start_loc.shape[0]) - 1 != 1:
+        return None, f"persist:requests={int(fm.query_start_loc.shape[0]) - 1}"
+    draft = int(forward_batch.spec_info.draft_token_num)
+    if seq_len != draft or draft not in (5, 6):
+        return None, f"persist:rows={seq_len},draft={draft}"
+    if getattr(forward_batch, "ragged_verify_layout", None) is not None:
+        return None, "persist:ragged_verify_layout"
+    if fm.retrieve_parent_token is not None:
+        return None, "persist:retrieve_parent_token"
+    cache = lin.state_layer_cache(layer.layer_id)
+    if getattr(cache, "replayssm_rawv", None) is None:
+        return None, "persist:missing_replayssm_rawv"
+    cache_indices = fm.mamba_cache_indices
+    query_start_loc = fm.query_start_loc
+    scratch = select_verify_intermediate_state_indices(
+        lin.verify_intermediate_state_indices,
+        forward_batch.req_pool_indices,
+        lambda: cache_indices[: query_start_loc.shape[0] - 1] >= 0,
+        lin.req_to_token_pool.size,
+    )
+    ring_rows = cache_indices
+    if lin.state_pool is not None and lin.state_pool.replayssm_request_ring:
+        ring_rows = getattr(fm, "replayssm_ring_indices", None)
+        if ring_rows is None:
+            return None, "persist:request_ring_without_rows"
+    ops = dict(
+        conv_state=cache.conv[0],
+        ssm_state=cache.temporal,
+        state_slots=cache_indices[:1],
+        scratch_rows=scratch[:1],
+        ring_rows=ring_rows[:1],
+        conv_window=cache.intermediate_conv_window[0],
+        rings=(cache.replayssm_rawv, cache.replayssm_rawk, cache.replayssm_g, cache.replayssm_beta),
+    )
+    return ops, None
+
+
+def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forward_batch: Any):
+    """The persistent KDA half-layer (qkvbfg + conv + recurrence + rings + gated norm + o_proj) in one launch,
+    or None to hand back to the separate-kernel path."""
+    from sglang.srt.layers.cp.interleave import (
+        cp_interleave_to_sequence_order,
+        cp_sequence_to_interleave_order,
+    )
+
+    backend = getattr(forward_batch, "attn_backend", None)
+    lin = getattr(backend, "linear_attn_backend", backend)
+    gathered_rows = hidden_states.shape[0]
+    x = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+    ops, reason = _kda_persist_operands(lin, module.attn, forward_batch, int(x.shape[0]))
+    if reason is None and not x.is_contiguous():
+        reason = "persist:x_not_contiguous"
+    if reason is None and torch.cuda.is_current_stream_capturing() and not kp.ready(int(x.shape[0])):
+        reason = "persist:kernel_not_built_before_capture"
+    if reason is not None:
+        _log_handback_once("kda_persist", reason)
+        return None
+    key = id(module)
+    if _KDA_PERSIST_CHECK and not torch.cuda.is_current_stream_capturing():
+        n = _KDA_PERSIST_CHECKED.get(key, 0)
+        if n < _KDA_PERSIST_CHECK:
+            _KDA_PERSIST_CHECKED[key] = n + 1
+            _kda_persist_check(module, kp, x, ops, forward_batch)
+    y = kp.run(x, **ops)
+    _record_invocation("kda_persist")
+    return cp_sequence_to_interleave_order(y, forward_batch, gathered_rows)
+
+
+def _kda_persist_check(module: Any, kp: Any, x: torch.Tensor, ops: dict, forward_batch: Any) -> None:
+    """Eager A/B on the served inputs: separate-kernel path (FlashInfer/cuBLAS qkvbfg, LMK2 cluster verify,
+    o_proj) vs the persistent kernel; restores the rings and the conv window between the two."""
+    router = _KDA_ROUTERS.get(id(module))
+    T = int(x.shape[0])
+    rawv, rawk, rg, rb = ops["rings"]
+    rr = int(ops["ring_rows"][0]); sr = int(ops["scratch_rows"][0])
+    cw = ops["conv_window"]
+    saved = (rawv[rr].clone(), rawk[rr].clone(), rg[rr].clone(), rb[rr].clone(), cw[sr].clone())
+    fused = module.fused_qkvbfg_a_proj(x)
+    mixed, beta, fg = torch.split(fused, module.split_sizes, dim=-1)
+    f_a = fg[:, : module.head_dim]
+    g_a = fg[:, module.head_dim :]
+    on, _ = router.forward_verify(
+        mixed_qkv=mixed, f_a=f_a, g_a=g_a, beta=beta, conv_state=ops["conv_state"], ssm_state=ops["ssm_state"],
+        state_slots=ops["state_slots"], scratch_rows=ops["scratch_rows"], conv_window=cw, rings=ops["rings"],
+        cu_seqlens=lin_qsl(forward_batch), query_width=T, ring_rows=ops["ring_rows"],
+        fold_gate_proj=router.executor.g_b_weight is not None,
+    )
+    y_ref = module.o_proj(on)[0].clone()
+    ref = (rawv[rr, :, :T].clone(), rawk[rr, :, :T].clone(), rg[rr, :, :T].clone(), rb[rr, :, :T].clone(), cw[sr, :T].clone())
+    rawv[rr].copy_(saved[0]); rawk[rr].copy_(saved[1]); rg[rr].copy_(saved[2]); rb[rr].copy_(saved[3]); cw[sr].copy_(saved[4])
+    y = kp.run(x, **ops).clone()
+    got = (rawv[rr, :, :T], rawk[rr, :, :T], rg[rr, :, :T], rb[rr, :, :T], cw[sr, :T])
+
+    def rel(a_, b_):
+        a_, b_ = a_.double(), b_.double()
+        return float((a_ - b_).norm() / max(float(b_.norm()), 1e-30))
+
+    stats = dict(y_rel=rel(y, y_ref), y_maxabs=float((y.float() - y_ref.float()).abs().max()),
+                 y_absmax=float(y_ref.float().abs().max()), on_rel=rel(kp.On[:T], on),
+                 nan=bool(torch.isnan(y.float()).any()))
+    for name, g_, r_ in zip(("rawv", "rawk", "g", "beta", "cwin"), got, ref):
+        stats[name + "_rel"] = rel(g_, r_)
+    logger.info("NVIDIA megakernel: kda_persist check layer %s T=%d %s",
+                getattr(module, "layer_idx", "?"), T, " ".join(f"{k}={v:.3g}" if isinstance(v, float) else f"{k}={v}" for k, v in stats.items()))
+
+
+def lin_qsl(forward_batch: Any):
+    backend = getattr(forward_batch, "attn_backend", None)
+    lin = getattr(backend, "linear_attn_backend", backend)
+    return lin.forward_metadata.query_start_loc
 
 
 def _kda_verify_handback_reason(
