@@ -92,6 +92,7 @@ MOE_FQ_MAX_M = 8  # engine staging rows (engine_flash.XST_ROWS)
 # (MOE_FP=1), and light-cluster ring depth for last-round balance (MOE_BAL = 1 auto | 2 | 3).
 MOE_FP_ENV = "SGLANG_NVIDIA_MEGA_MOE_FP"
 MOE_BAL_ENV = "SGLANG_NVIDIA_MEGA_MOE_BAL"
+MOE_DEPTH_ENV = "SGLANG_NVIDIA_MEGA_MOE_DEPTH"  # ring depth of every cluster: 0 (4) | 2 | 3
 MOE_FP_MAX_M = 8  # engine_flash.FP_MAX_ROWS
 
 
@@ -213,6 +214,7 @@ class MegaMoeFlashRuntime:
         self.early = _env_flag(MOE_EARLY_ENV)
         self.fast_pack = _env_flag(MOE_FP_ENV)
         self.bal = _env_choice(MOE_BAL_ENV, (0, 1, 2, 3))
+        self.depth = _env_choice(MOE_DEPTH_ENV, (0, 2, 3))
         dev_idx = (
             device.index if device.index is not None else torch.cuda.current_device()
         )
@@ -314,6 +316,7 @@ class MegaMoeFlashRuntime:
             bool(early),
             bool(fast_pack),
             int(self.bal),
+            int(self.depth),
         )
         fn = self._engine_cache.get(key)
         if fn is None:
@@ -341,6 +344,7 @@ class MegaMoeFlashRuntime:
                     early=key[7],
                     fast_pack=key[8],
                     bal=key[9],
+                    depth=key[10],
                 ),
                 z,
                 z,

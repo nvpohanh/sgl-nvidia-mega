@@ -187,7 +187,7 @@ class Nvfp4MoeSmallM_Flash:
         xdump_addr: int = 0,
         fast_pack: bool = False,
         bal: int = 0,
-        bal_all: bool = False,
+        depth: int = 0,
     ):
         if inter % 64 != 0 or inter <= 0:
             raise ValueError(f"inter must be positive multiple of 64, got {inter}")
@@ -221,14 +221,18 @@ class Nvfp4MoeSmallM_Flash:
         #   bal:       ring depth of "light" clusters (fewer units than the busiest cluster): 2 | 3,
         #              or 1 = auto (off if the busiest cluster has <= 2 blocks, 2 if <= 6, else 3).
         #              Heavy clusters then get a larger share of HBM bandwidth before the last round.
-        #   bal_all:   (study) throttle every cluster, not only light ones.
+        #   depth:     ring depth (2 | 3) of EVERY cluster (0 = the full ring of 4): fewer weight bytes
+        #              in flight per SM (kb9: 144 x 147 KB oversubscribes HBM; 3 is faster). A light
+        #              cluster uses min(depth, bal depth).
         if fast_pack and fused_route:
             raise ValueError("fast_pack requires pre-routed ids (fused_route=False)")
         if bal not in (0, 1, 2, 3):
             raise ValueError(f"bal must be 0, 1 (auto), 2 or 3, got {bal}")
         self.fast_pack = bool(fast_pack)
         self.bal = int(bal)
-        self.bal_all = bool(bal_all)
+        if depth not in (0, 2, 3):
+            raise ValueError(f"depth must be 0, 2 or 3, got {depth}")
+        self.depth = int(depth)
         if self.fast_pack:
             off = ((self.smem_bytes + 127) // 128) * 128
             self.fp_em = off + FP_EM_B
@@ -248,7 +252,7 @@ class Nvfp4MoeSmallM_Flash:
             "early": self.early,
             "fast_pack": self.fast_pack,
             "bal": self.bal,
-            "bal_all": self.bal_all,
+            "depth": self.depth,
             "trace": self.trace_addr != 0,
         }
 
@@ -514,10 +518,10 @@ class Nvfp4MoeSmallM_Flash:
         cute.arch.sync_warp()
 
     @cute.jit
-    def throttle(self, misc, it, light, depth):
-        """bal: a light cluster issues chunk `it` only once chunk it - depth has been consumed."""
-        if cutlass.const_expr(self.bal != 0):
-            if light & (depth > 0) & (it >= depth):
+    def throttle(self, misc, it, depth):
+        """bal / depth: issue chunk `it` only once chunk it - depth has been consumed (0 = off)."""
+        if cutlass.const_expr(self.bal != 0 or self.depth != 0):
+            if (depth > 0) & (it >= depth):
                 j = it - depth
                 P.mbarrier_wait_parity(misc + B_EMPTY + 8 * (j % RING), (j // RING) & 1)
 
@@ -615,21 +619,21 @@ class Nvfp4MoeSmallM_Flash:
         lane,
     ):
         policy = P.l2_policy("evict_first")
-        light = False
-        depth = Int32(0)
+        depth = Int32(self.depth)
         if cutlass.const_expr(self.bal != 0):
             total_b = Int32(P.ld_shared_u32(misc + M_NTILES)) * self.q_groups
             maxb = (total_b + nclusters - 1) // nclusters
             light = (nunits // self.q_acc) < maxb
-            if cutlass.const_expr(self.bal_all):
-                light = nunits > 0
+            dl = Int32(self.bal)
             if cutlass.const_expr(self.bal == 1):
+                dl = Int32(0)
                 if maxb > 6:
-                    depth = Int32(3)
+                    dl = Int32(3)
                 elif maxb > 2:
-                    depth = Int32(2)
-            else:
-                depth = Int32(self.bal)
+                    dl = Int32(2)
+            if light & (dl > 0):
+                if (depth == 0) | (dl < depth):
+                    depth = dl
         if (lane == 0) & (nunits > 0):
             t0, q0, _, _ = self.unit_tile_q(cl, nclusters, Int32(0))
             e0 = P.ld_shared_s32(base + OFF_TILE_E + t0 * 4)
@@ -664,7 +668,7 @@ class Nvfp4MoeSmallM_Flash:
                                 c0 = pre0
                             for c in cutlass.range(c0, FC1_CHUNKS, unroll=1):
                                 s = it % RING
-                                self.throttle(misc, it, light, depth)
+                                self.throttle(misc, it, depth)
                                 if it >= RING:
                                     P.mbarrier_wait_parity(
                                         misc + B_EMPTY + 8 * s, ((it // RING) - 1) & 1
@@ -693,7 +697,7 @@ class Nvfp4MoeSmallM_Flash:
                                 * FC2_RECORD
                             )
                             s = it % RING
-                            self.throttle(misc, it, light, depth)
+                            self.throttle(misc, it, depth)
                             if it >= RING:
                                 P.mbarrier_wait_parity(
                                     misc + B_EMPTY + 8 * s, ((it // RING) - 1) & 1
