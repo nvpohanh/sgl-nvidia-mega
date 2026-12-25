@@ -178,9 +178,14 @@ class KdaClusterSplit:
         assert not self.ring_rows_arg or replayssm
         assert not self.fold_gate_proj or (replayssm and tokens <= 8)
 
-        # schedule = (early, lanes, occ, C[, evict[, trigger]]); trigger 0 = PDL dependents at
-        # entry only at B=1 (default), 1 = at entry for every B, 2 = never at entry.
-        early, lanes, self.occupancy, cluster, evict, trigger = (*schedule, 0, 0, 0)[:6]
+        # schedule = (early, lanes, occ, C[, evict[, trigger[, owned_gates]]]); trigger 0 = PDL
+        # dependents at entry only at B=1 (default), 1 = at entry for every B, 2 = never at
+        # entry. owned_gates=1 (H31): with fold_gate_proj, each CTA computes the folded g_b
+        # dot only for the tokens it writes (t % C == partition); others are never read.
+        early, lanes, self.occupancy, cluster, evict, trigger, owned_gates = (
+            *schedule, 0, 0, 0, 0
+        )[:7]
+        self.owned_gates = bool(owned_gates)
         self.early = bool(early)
         self.staged = early >= 2
         if replayssm:
@@ -401,7 +406,14 @@ class KdaClusterSplit:
                                 gates.append(gate[row, qk_channel])
                         else:
                             betas.append(Float32(beta[row, head]))
-                            if cutlass.const_expr(self.fold_gate_proj):
+                            if cutlass.const_expr(
+                                self.fold_gate_proj and self.owned_gates
+                            ):
+                                g = Float32(0)
+                                if partition == t % self.cluster:
+                                    g = self.gate_dot(gate, row, gate_w)
+                                gates.append(g)
+                            elif cutlass.const_expr(self.fold_gate_proj):
                                 gates.append(self.gate_dot(gate, row, gate_w))
                             elif cutlass.const_expr(not defer_norm_gate):
                                 gates.append(Float32(gate[row, qk_channel]))
