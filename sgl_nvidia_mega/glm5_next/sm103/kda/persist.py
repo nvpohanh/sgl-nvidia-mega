@@ -149,8 +149,8 @@ static __device__ __forceinline__ void ffma2(float& d0, float& d1, float a0, flo
 }
 
 #ifdef PROF
-#define TSW(k) do { u64 _t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t)); ts[(u64)blockIdx.x * 16 + (k)] = _t; } while (0)
-#define TS(k) do { if (threadIdx.x == 0) { u64 _t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t)); ts[(u64)blockIdx.x * 16 + (k)] = _t; } } while (0)
+#define TSW(k) do { u64 _t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t)); ts[(u64)bid * 16 + (k)] = _t; } while (0)
+#define TS(k) do { if (threadIdx.x == 0) { u64 _t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t)); ts[(u64)bid * 16 + (k)] = _t; } } while (0)
 #else
 #define TS(k) do {} while (0)
 #define TSW(k) do {} while (0)
@@ -206,9 +206,21 @@ struct Args {
 
 extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
   extern __shared__ __align__(128) unsigned char smem[];
-  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, bid = blockIdx.x;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int NS = a.NS;
   int* ctl = a.ctl;
+#ifndef NOTICKET
+  // Roles by arrival order, not blockIdx: when a co-running kernel (the AR+mHC cluster kernel, 221 regs x 256
+  // threads) holds part of the SMs, the CTAs that become resident first take the core roles (their weight preload
+  // runs under the boundary), and the rest stream. ctl[2] counts modulo gridDim.x, so it needs no reset.
+  __shared__ int s_ticket;
+  if (tid == 0) s_ticket = (int)atomicInc((unsigned*)(ctl + 2), gridDim.x - 1);
+  __syncthreads();
+  const int ncore_ctas = (int)gridDim.x - NS;
+  const int bid = s_ticket < ncore_ctas ? NS + s_ticket : s_ticket - ncore_ctas;
+#else
+  const int bid = blockIdx.x;
+#endif
   float* P = a.P;
   u64* ts = a.ts;
   const int gen = *(volatile int*)ctl;
