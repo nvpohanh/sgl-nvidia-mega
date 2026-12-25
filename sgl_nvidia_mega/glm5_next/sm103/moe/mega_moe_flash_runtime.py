@@ -88,6 +88,21 @@ def fused_route_max_m() -> int:
 MOE_FQ_ENV = "SGLANG_NVIDIA_MEGA_MOE_FQ"
 MOE_EARLY_ENV = "SGLANG_NVIDIA_MEGA_MOE_EARLY"
 MOE_FQ_MAX_M = 8  # engine staging rows (engine_flash.XST_ROWS)
+# opt/moe-pack (default off): early unit-0/1 FC1 TMA before pack (0 | 2 | 4 chunks; pre-routed engines,
+# M <= 8) and light-cluster ring depth for last-round balance (0 | 2 | 3).
+MOE_ET_ENV = "SGLANG_NVIDIA_MEGA_MOE_ET"
+MOE_BAL_ENV = "SGLANG_NVIDIA_MEGA_MOE_BAL"
+MOE_ET_MAX_M = 8  # engine_flash.ET_MAX_ROWS
+
+
+def _env_choice(name: str, allowed: Tuple[int, ...]) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return 0
+    val = int(raw)
+    if val not in allowed:
+        raise ValueError(f"{name} must be one of {allowed}, got {raw!r}")
+    return val
 
 
 def _env_flag(name: str) -> bool:
@@ -196,6 +211,8 @@ class MegaMoeFlashRuntime:
         #   MOE_EARLY: early cluster arrive + tensormap prefetch before griddepcontrol.wait
         self.fuse_quant = _env_flag(MOE_FQ_ENV)
         self.early = _env_flag(MOE_EARLY_ENV)
+        self.early_tma = _env_choice(MOE_ET_ENV, (0, 2, 4))
+        self.bal = _env_choice(MOE_BAL_ENV, (0, 2, 3))
         dev_idx = (
             device.index if device.index is not None else torch.cuda.current_device()
         )
@@ -280,9 +297,12 @@ class MegaMoeFlashRuntime:
         bias_bf16: bool,
         fuse_quant: bool = False,
         early: Optional[bool] = None,
+        early_tma: int = 0,
     ):
         if early is None:
             early = self.early
+        if fused_route:
+            early_tma = 0
         key = (
             int(inter),
             int(q_acc),
@@ -292,6 +312,8 @@ class MegaMoeFlashRuntime:
             bool(bias_bf16) if fused_route else False,
             bool(fuse_quant),
             bool(early),
+            int(early_tma),
+            int(self.bal),
         )
         fn = self._engine_cache.get(key)
         if fn is None:
@@ -317,6 +339,8 @@ class MegaMoeFlashRuntime:
                     bias_bf16=key[5],
                     fuse_quant=key[6],
                     early=key[7],
+                    early_tma=key[8],
+                    bal=key[9],
                 ),
                 z,
                 z,
@@ -351,10 +375,18 @@ class MegaMoeFlashRuntime:
         # Non-fused engines (for 5 <= M <= 16 and pre-routed topk)
         for qa in q_accs:
             self._get_engine(inter, qa, swiglu_limit, False, False, False)
+        if self.early_tma:
+            et_qas = sorted({_pick_q_acc(inter, m) for m in range(1, MOE_ET_MAX_M + 1)})
+            for qa in et_qas:
+                self._get_engine(inter, qa, swiglu_limit, False, False, False, False, None, self.early_tma)
         if self.fuse_quant:
             fq_qas = sorted({_pick_q_acc(inter, m) for m in range(1, MOE_FQ_MAX_M + 1)})
             for qa in fq_qas:
                 self._get_engine(inter, qa, swiglu_limit, False, False, False, True)
+                if self.early_tma:
+                    self._get_engine(
+                        inter, qa, swiglu_limit, False, False, False, True, None, self.early_tma
+                    )
         # Routing + fused_route=True engines (for M <= fused_route_max_m), one per q_acc the
         # fused range can pick (TP4: q_acc 1 for M <= 6, 2 above; TP8: 1 for M <= 8).
         fused_qas = sorted(
@@ -423,6 +455,7 @@ class MegaMoeFlashRuntime:
             xs_ptr = Int64(x_sf_u8.data_ptr())
 
         out_slice = self.out_fp32[:m]
+        et = self.early_tma if m <= MOE_ET_MAX_M else 0
 
         if topk_ids is not None and topk_weights is not None:
             ids_arg = topk_ids.to(torch.int32).contiguous()
@@ -430,7 +463,7 @@ class MegaMoeFlashRuntime:
             if routed_scaling_factor != 1.0:
                 wts_arg = wts_arg * float(routed_scaling_factor)
             wts_arg = wts_arg.contiguous()
-            eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq)
+            eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, et)
             id_ptr = Int64(ids_arg.data_ptr())
             wt_ptr = Int64(wts_arg.data_ptr())
         else:
@@ -460,7 +493,7 @@ class MegaMoeFlashRuntime:
                     Int32(m),
                     cstr,
                 )
-                eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq)
+                eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, et)
                 id_ptr = Int64(self.ids_buf.data_ptr())
                 wt_ptr = Int64(self.wts_buf.data_ptr())
 

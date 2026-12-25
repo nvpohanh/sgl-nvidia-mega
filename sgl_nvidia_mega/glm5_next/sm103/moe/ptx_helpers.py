@@ -717,6 +717,16 @@ def ld_cg_v4_u32_pred(address, pred):
     return code, "=r,=r,=r,=r,l,r", (Int64(address), Int32(pred))
 
 
+@ptx_op(Int32)
+def ld_cg_s32_pred(address, pred):
+    """ld.global.cg.s32 under a predicate; -1 when pred == 0 (no access)."""
+    code = (
+        "{ .reg .pred p; setp.ne.b32 p, $2, 0; mov.s32 $0, -1; "
+        "@p ld.global.cg.s32 $0, [$1]; }"
+    )
+    return code, "=r,l,r", (Int64(address), Int32(pred))
+
+
 @ptx_op(Float32)
 def ld_cg_f32_pred(address, pred):
     code = (
