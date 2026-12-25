@@ -63,8 +63,18 @@ _LAYOUT_VERIFIED: set[int] = set()
 _PREPARED_EXPERTS: dict[int, PreparedMoeLayer] = {}
 
 
+MOE_FLASH_MAX_M_ENV = "SGLANG_NVIDIA_MEGA_MOE_FLASH_MAX_M"
+
+
 def mega_nvfp4_moe_max_m() -> int:
-    return MOE_FLASH_MAX_M
+    """moe_flash dispatch ceiling: MOE_FLASH_MAX_M (16) unless SGLANG_NVIDIA_MEGA_MOE_FLASH_MAX_M
+    raises it (clamped to [1, MAX_ROWS = 32]: the engine's pack, tile tables, ids/weights and
+    out_fp32 buffers all hold 32 rows; oneshot_ar_mhc serves M <= 32). H17: TP4 MTP-5 B=3 verify
+    is 18 rows, which otherwise hands back to SGLang's MoE."""
+    raw = os.environ.get(MOE_FLASH_MAX_M_ENV, "").strip()
+    if not raw:
+        return MOE_FLASH_MAX_M
+    return max(1, min(int(raw), MAX_ROWS))
 
 
 def fused_route_max_m() -> int:
@@ -108,6 +118,71 @@ def _env_choice(name: str, allowed: Tuple[int, ...]) -> int:
 
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# H17 measurement only (default off; it adds ~5 small kernels per MoE layer, so never in a timed arm):
+# SGLANG_NVIDIA_MEGA_MOE_UNION_STATS=1 accumulates, per verify/decode row count m, the routed-expert union
+# (distinct experts), the engine tile count (sum over experts of ceil(rows/8)) and the number of experts with
+# > 8 rows, on the device (CUDA-graph safe: static shapes), and a daemon thread on TP rank 0 logs them every
+# SGLANG_NVIDIA_MEGA_MOE_UNION_STATS_S seconds ("MOE_UNION m=.. calls=.. union=.. tiles=.. over8=..").
+MOE_UNION_STATS_ENV = "SGLANG_NVIDIA_MEGA_MOE_UNION_STATS"
+
+
+class _UnionStats:
+    def __init__(self, device: torch.device) -> None:
+        import threading
+
+        self.device = device
+        # [m, (calls, union, tiles, over8, union^2)] for m = 0..32
+        self.acc = torch.zeros((MAX_ROWS + 1, 5), dtype=torch.float64, device=device)
+        self.ones = torch.ones((MAX_ROWS * TOP_K,), dtype=torch.int32, device=device)
+        self.cnt = torch.zeros((NUM_EXPERTS,), dtype=torch.int32, device=device)
+        self.period = float(os.environ.get(MOE_UNION_STATS_ENV + "_S", "15") or 15)
+        self.rank0 = True
+        try:
+            import torch.distributed as dist
+
+            self.rank0 = (not dist.is_initialized()) or dist.get_rank() == 0
+        except Exception:  # noqa: BLE001
+            pass
+        if self.rank0:
+            threading.Thread(target=self._loop, daemon=True, name="moe-union-stats").start()
+
+    def record(self, ids: torch.Tensor, m: int) -> None:
+        flat = ids[:m].reshape(-1).to(torch.int64)
+        self.cnt.zero_()
+        self.cnt.index_add_(0, flat, self.ones[: flat.numel()])
+        c = self.cnt
+        u = (c > 0).sum().to(torch.float64)
+        t = ((c + 7) // 8).sum().to(torch.float64)
+        o = (c > 8).sum().to(torch.float64)
+        row = torch.stack([torch.ones_like(u), u, t, o, u * u])
+        self.acc[m].add_(row)
+
+    def _loop(self) -> None:
+        import time
+
+        torch.cuda.set_device(self.device)
+        last = None
+        while True:
+            time.sleep(self.period)
+            try:
+                a = self.acc.cpu()
+            except Exception as exc:  # noqa: BLE001
+                logger.info("MOE_UNION read failed: %r", exc)
+                continue
+            if last is not None and torch.equal(a, last):
+                continue
+            last = a
+            for m in range(1, MAX_ROWS + 1):
+                n = float(a[m, 0])
+                if n > 0:
+                    mu = float(a[m, 1]) / n
+                    sd = max(0.0, float(a[m, 4]) / n - mu * mu) ** 0.5
+                    logger.info(
+                        "MOE_UNION m=%d calls=%d union=%.2f sd=%.2f tiles=%.2f over8=%.3f",
+                        m, int(n), mu, sd, float(a[m, 2]) / n, float(a[m, 3]) / n,
+                    )
 
 
 def get_prepared_moe_layer(experts: object) -> Optional[PreparedMoeLayer]:
@@ -226,6 +301,7 @@ class MegaMoeFlashRuntime:
         self.ids_buf = torch.empty((32, TOP_K), dtype=torch.int32, device=device)
         self.wts_buf = torch.empty((32, TOP_K), dtype=torch.float32, device=device)
 
+        self.union_stats = _UnionStats(device) if _env_flag(MOE_UNION_STATS_ENV) else None
         self._engine_cache: Dict[Tuple, object] = {}
         self._route_cache: Dict[Tuple[bool, bool], object] = {}
         self._fin_cache: Dict[bool, object] = {}
@@ -466,6 +542,8 @@ class MegaMoeFlashRuntime:
                 wts_arg = wts_arg * float(routed_scaling_factor)
             wts_arg = wts_arg.contiguous()
             eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp)
+            if self.union_stats is not None:
+                self.union_stats.record(ids_arg, m)
             id_ptr = Int64(ids_arg.data_ptr())
             wt_ptr = Int64(wts_arg.data_ptr())
         else:
@@ -496,6 +574,8 @@ class MegaMoeFlashRuntime:
                     cstr,
                 )
                 eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp)
+                if self.union_stats is not None:
+                    self.union_stats.record(self.ids_buf, m)
                 id_ptr = Int64(self.ids_buf.data_ptr())
                 wt_ptr = Int64(self.wts_buf.data_ptr())
 
