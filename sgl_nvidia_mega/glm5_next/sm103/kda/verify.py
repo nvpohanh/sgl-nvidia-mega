@@ -42,21 +42,27 @@ def decode_conv_weight(weight: torch.Tensor) -> torch.Tensor:
     return w.view(3, -1, width).transpose(1, 2).contiguous().float()
 
 
-# H31 (work/notes/h31-rowcost.md): B >= 2 verify schedules measured on GB300 in a PDL chain
-# (FI qkvbfg GEMM -> KDA -> FI o_proj, kb-h31 bench_kda.py). Opt-in with
-# SGLANG_NVIDIA_MEGA_KDA_BATCH_SCHED=1; B=1 keeps the calibrated schedule below. Explicit
-# per-B override for A/B: SGLANG_NVIDIA_MEGA_KDA_SCHED="2=0,8,0,4,0,1;3=..." (heads 16 only).
-# Schedule = (early, lanes, occ, C, evict, trigger); every entry is bit-exact to the stock one
-# (same per-row math and reduction order; only the CTA split and launch bounds differ).
+# H31 (work/notes/h31-rowcost.md): TP4 verify schedules measured on GB300 in a PDL chain
+# (FI qkvbfg GEMM -> KDA -> FI o_proj, kb-h31 bench_kda.py, v4). Opt-in:
+# SGLANG_NVIDIA_MEGA_KDA_BATCH_SCHED=1 -> B=2/3 entries; =2 -> also B=1. Explicit per-B override
+# for A/B: SGLANG_NVIDIA_MEGA_KDA_SCHED="2=0,8,1,4,0,0,1;3=..." (heads 16 only, every T).
+# Schedule = (early, lanes, occ, C, evict, trigger, owned_gates); every entry is bit-exact to the
+# stock one (same per-row math and reduction order; only the CTA split, launch bounds and the
+# folded g_b dot of tokens a CTA never writes differ). Keys (heads, B) or (heads, B, T).
 KDA_BATCH_SCHED_ENV = "SGLANG_NVIDIA_MEGA_KDA_BATCH_SCHED"
 KDA_SCHED_ENV = "SGLANG_NVIDIA_MEGA_KDA_SCHED"
 _H31_BATCH_SCHED = {
-    # TP4 B=2 (128 CTAs): no occupancy-2 register cap, one CTA per SM. kb-h31 v3, chain us/layer
-    # T=6 28.81 -> 24.21, T=5 27.44 -> 22.93 (B=1 22.9 / 21.2); core 13.85 -> 10.91.
-    (16, 2): (0, 8, 1, 4),
-    # TP4 B=3 keeps (0, 8, 2, 4): every 1-CTA-per-SM split measured slower in the chain
-    # (C=4 occ 1: 192 CTAs > 152 SMs; C=3: 48 three-CTA clusters do not co-schedule; C=2: the
-    # 64-row CTAs crowd the qkvbfg GEMM and are not bitwise at B=3).
+    # chain us/layer stock -> entry (v4): T=6 28.58 -> 23.33, T=5 27.44 -> 21.73. occ 1 (no
+    # 204-register cap; 128 CTAs fit one per SM) + owned gates.
+    (16, 2): (0, 8, 1, 4, 0, 0, 1),
+    # T=6 32.91 -> 28.07, T=5 28.72 -> 24.46: occ 2 kept (192 CTAs; every 1-CTA/SM split is
+    # slower: C=4 occ 1 two waves, C=3 clusters do not co-schedule), owned gates.
+    (16, 3): (0, 8, 2, 4, 0, 0, 1),
+}
+_H31_B1_SCHED = {
+    # T=6 22.68 -> 20.64, T=5 21.10 -> 19.33 (owned gates; occ 1 at T=5).
+    (16, 1, 6): (0, 8, 0, 4, 0, 0, 1),
+    (16, 1, 5): (0, 8, 1, 4, 0, 0, 1),
 }
 
 
@@ -65,8 +71,11 @@ def _sched_overrides():
     import os
 
     table = {}
-    if os.environ.get(KDA_BATCH_SCHED_ENV, "0").strip().lower() in ("1", "true", "yes"):
+    level = os.environ.get(KDA_BATCH_SCHED_ENV, "0").strip().lower()
+    if level in ("1", "2", "true", "yes"):
         table.update(_H31_BATCH_SCHED)
+    if level == "2":
+        table.update(_H31_B1_SCHED)
     raw = os.environ.get(KDA_SCHED_ENV, "").strip()
     for tok in filter(None, (t.strip() for t in raw.split(";"))):
         b, vals = tok.split("=", 1)
@@ -95,7 +104,8 @@ def select_verify_schedule(
     if queries < 2 or queries > 16 or requests < 1:
         return None
     if queries <= 8:
-        forced = _sched_overrides().get((heads, requests))
+        table = _sched_overrides()
+        forced = table.get((heads, requests, queries), table.get((heads, requests)))
         if forced is not None:
             return forced
     occ_multi = 1 if queries > 8 else 2
