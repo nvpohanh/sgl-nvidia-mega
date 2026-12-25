@@ -316,8 +316,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
           }
         }
       }
-      return;
-#endif
+#else
       for (int j = 0; j < tot; ++j) {
         const int b = j % STAGES;
         if (j >= STAGES) wait_parity(smem_u32(empty + b), (u32)(((j / STAGES) - 1) & 1));
@@ -341,6 +340,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
           }
         }
       }
+#endif
       return;
     }
     // padded request (slot < 0): rings / conv windows untouched, output 0 (as the served kernel)
