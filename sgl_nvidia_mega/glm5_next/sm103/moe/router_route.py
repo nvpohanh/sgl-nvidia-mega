@@ -65,14 +65,14 @@ def _smem_bytes(mtiles: int) -> int:
 
 
 @cache
-def load_router_route(device_index: int, mtiles: int):
+def load_router_route(device_index: int, mtiles: int, prof: bool = False):
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
         torch.zeros(1, device=device)
         major, minor = torch.cuda.get_device_capability(device)
-        options = ("-std=c++17", f"-DRR_MTILES={mtiles}")
+        options = ("-std=c++17", f"-DRR_MTILES={mtiles}", f"-DRR_PROF={int(prof)}")
         cubin = _compile_source(
-            SOURCE.read_text(), f"glm5_router_route_m{mtiles}", f"sm_{major}{minor}a", options
+            SOURCE.read_text(), f"glm5_router_route_m{mtiles}{'_prof' if prof else ''}", f"sm_{major}{minor}a", options
         )
         kernel = _load(cubin, SYMBOL, (THREADS, 1, 1), _smem_bytes(mtiles))
         cu = _driver()
@@ -114,12 +114,12 @@ def stock_min_m() -> Optional[int]:
 class FusedRouterRoute:
     """Router GEMM + top-8 for one GLM-5.3-Flash MoE gate (weight [288, 4096] BF16, FP32 bias)."""
 
-    def __init__(self, device: torch.device, min_rows: int, max_rows: int):
+    def __init__(self, device: torch.device, min_rows: int, max_rows: int, prof: bool = False):
         self.device = device
         self.min_rows = int(min_rows)
         self.max_rows = int(max_rows)
         idx = device.index if device.index is not None else torch.cuda.current_device()
-        self.kernels = {mt: load_router_route(idx, mt) for mt in (1, 2) if 8 * (mt - 1) < self.max_rows}
+        self.kernels = {mt: load_router_route(idx, mt, prof) for mt in (1, 2) if 8 * (mt - 1) < self.max_rows}
 
     @staticmethod
     def why_not(gate, bias: Optional[torch.Tensor]) -> str:
@@ -156,6 +156,7 @@ class FusedRouterRoute:
         weights_out: torch.Tensor,
         logits_out: Optional[torch.Tensor] = None,
         stream: Optional[int] = None,
+        prof: Optional[torch.Tensor] = None,
     ) -> None:
         m = int(x.shape[0])
         kernel = self.kernels[1 if m <= 8 else 2]
@@ -174,6 +175,7 @@ class FusedRouterRoute:
                 ctypes.c_void_p(0 if logits_out is None else logits_out.data_ptr()),
                 ctypes.c_int64(x.stride(0)),
                 ctypes.c_uint32(m),
+                ctypes.c_void_p(0 if prof is None else prof.data_ptr()),
             ],
             stream,
             cluster=(CTAS, 1, 1),
