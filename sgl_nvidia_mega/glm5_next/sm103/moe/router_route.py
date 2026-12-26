@@ -34,8 +34,9 @@ from sgl_nvidia_mega.common.jit import load as _load
 logger = logging.getLogger(__name__)
 
 ROUTER_FUSED_ENV = "SGLANG_NVIDIA_MEGA_MOE_ROUTER_FUSED"
-# 1 (default): the shared-expert fork follows the fused kernel in stream order (its alt stream waits
-# for router + route, as it waits for the router GEMM today); 0: fork before it (alt waits for x only)
+# 0 (default): the shared-expert fork comes before the fused kernel (alt waits for x only); 1: after it
+# (alt waits for router + route). 1 measured B1 +330 us/cycle at TP4 K5: the engine, released early by the
+# fused kernel's PDL trigger, fills the SMs and the shared expert waits behind it (H54 notes).
 ROUTER_FUSED_FORK_AFTER_ENV = "SGLANG_NVIDIA_MEGA_MOE_ROUTER_FUSED_FORK_AFTER"
 
 SOURCE = Path(__file__).resolve().parent / "src" / "router_route.cu"
@@ -45,13 +46,14 @@ STOCK_SCHEDULE = (4, 8)  # (warps, cluster) the kernel reproduces
 CTAS = 16
 THREADS = 576
 MAX_ROWS = 16
-# largest M the fused path serves (default 16; 8 keeps B2-sized verifies on the stock path)
+# largest M the fused path serves (default 8: the B1 verify; at M = 12 (B2) the 16-CTA cluster contends with
+# the shared expert for placement and measured B2 +200 us/cycle in-server, so B2 stays on the stock path)
 ROUTER_FUSED_MAX_M_ENV = "SGLANG_NVIDIA_MEGA_MOE_ROUTER_FUSED_MAX_M"
 
 
 def router_fused_max_m() -> int:
     raw = os.environ.get(ROUTER_FUSED_MAX_M_ENV, "").strip()
-    return MAX_ROWS if not raw else max(0, min(int(raw), MAX_ROWS))
+    return 8 if not raw else max(0, min(int(raw), MAX_ROWS))
 
 
 def router_fused_enabled() -> bool:
@@ -59,7 +61,7 @@ def router_fused_enabled() -> bool:
 
 
 def router_fused_fork_after() -> bool:
-    return os.environ.get(ROUTER_FUSED_FORK_AFTER_ENV, "1").strip() != "0"
+    return os.environ.get(ROUTER_FUSED_FORK_AFTER_ENV, "0").strip() not in ("", "0")
 
 
 def _smem_bytes(mtiles: int) -> int:
