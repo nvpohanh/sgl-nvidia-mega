@@ -472,6 +472,10 @@ class MegaMoeFlashRuntime:
             self.router_fused = None
             return
         self.router_fused = fused
+        if _H54_CHECK:
+            from .router_route import DeviceCheck
+
+            self._h54_dev_check = DeviceCheck(self.device)
         logger.info(
             "H54 fused router+route active for M %d..%d (bitwise check vs tiny_gemm_bf16 + MoeRouteTop8_Flash PASS)",
             fused.min_rows,
@@ -508,42 +512,14 @@ class MegaMoeFlashRuntime:
             None,
             torch.cuda.current_stream(hidden_states.device).cuda_stream,
         )
-        if _H54_CHECK and not torch.cuda.is_current_stream_capturing():
-            self._h54_check(gate, hidden_states, routing_bias, routed_scaling_factor)
+        if _H54_CHECK:
+            if getattr(self, "_h54_dev_check", None) is None:
+                from .router_route import DeviceCheck
 
-    def _h54_check(self, gate, x, bias, scale) -> None:
-        """Measurement only (SGLANG_NVIDIA_MEGA_H54_CHECK=1, eager servers): the stock path on the same
-        call, compared bitwise; SGLANG_NVIDIA_MEGA_H54_DUMP=DIR saves the first calls' inputs (rank 0)."""
-        from .router_route import stock_route
-
-        m = int(x.shape[0])
-        ids = torch.empty((m, TOP_K), dtype=torch.int32, device=x.device)
-        wts = torch.empty((m, TOP_K), dtype=torch.float32, device=x.device)
-        stock_route(self, x, gate.weight, bias, float(scale), ids, wts)
-        same = torch.equal(ids, self.ids_buf[:m]) and torch.equal(
-            wts.view(torch.int32), self.wts_buf[:m].view(torch.int32)
-        )
-        st = self._h54_stats = getattr(self, "_h54_stats", {"calls": 0, "bad": 0, "by_m": {}})
-        st["calls"] += 1
-        st["bad"] += int(not same)
-        st["by_m"][m] = st["by_m"].get(m, 0) + 1
-        if not same and st["bad"] <= 5:
-            logger.warning("H54_CHECK mismatch m=%d stock=%s fused=%s", m, ids.tolist(), self.ids_buf[:m].tolist())
-        if st["calls"] % 2000 == 0:
-            logger.warning("H54_CHECK calls=%d bad=%d by_m=%s", st["calls"], st["bad"], st["by_m"])
-        dump = os.environ.get("SGLANG_NVIDIA_MEGA_H54_DUMP", "")
-        rank0 = (x.device.index or 0) == 0
-        if dump and rank0 and st["calls"] <= int(os.environ.get("SGLANG_NVIDIA_MEGA_H54_DUMP_N", "4000")):
-            buf = self.__dict__.setdefault("_h54_dump", [])
-            buf.append({"x": x.detach().cpu(), "w_id": id(gate), "ids": ids.cpu(), "wts": wts.cpu()})
-            if id(gate) not in self.__dict__.setdefault("_h54_gates", {}):
-                self._h54_gates[id(gate)] = (gate.weight.detach().cpu(), bias.detach().cpu())
-            if len(buf) >= 500:
-                os.makedirs(dump, exist_ok=True)
-                torch.save(buf, os.path.join(dump, f"cap_{st['calls']:07d}.pt"))
-                torch.save(self._h54_gates, os.path.join(dump, "gates.pt.tmp"))
-                os.replace(os.path.join(dump, "gates.pt.tmp"), os.path.join(dump, "gates.pt"))
-                buf.clear()
+                self._h54_dev_check = DeviceCheck(self.device)
+            self._h54_dev_check.run(
+                self, hidden_states, gate.weight, routing_bias, float(routed_scaling_factor), self.ids_buf, self.wts_buf
+            )
 
     def launch_moe_to_fp32(
         self,

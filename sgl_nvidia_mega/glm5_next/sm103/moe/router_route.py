@@ -276,3 +276,55 @@ def get_fused_router_route(rt, gate, bias) -> Optional[FusedRouterRoute]:
         )
     _FUSED[key] = fused
     return fused
+
+
+class DeviceCheck:
+    """H54_CHECK: stock path + on-device bitwise compare per fused call (graph-capturable); counters in mapped host
+    memory, logged by a daemon thread (no CUDA call off the main thread)."""
+
+    def __init__(self, device: torch.device):
+        import threading
+        import time
+
+        cu = _driver()
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        major, minor = torch.cuda.get_device_capability(device)
+        cubin = _compile_source(
+            SOURCE.read_text(), "glm5_router_route_cmp", f"sm_{major}{minor}a", ("-std=c++17",)
+        )
+        self.kernel = _load(cubin, "glm5_router_route_cmp", (128, 1, 1), 0)
+        self.n = 32
+        (self.hptr,) = _check(cu.cuMemHostAlloc(4 * self.n, cu.CU_MEMHOSTALLOC_DEVICEMAP | cu.CU_MEMHOSTALLOC_PORTABLE), "cuMemHostAlloc")
+        self.host = (ctypes.c_uint32 * self.n).from_address(int(self.hptr))
+        for i in range(self.n):
+            self.host[i] = 0
+        (self.dptr,) = _check(cu.cuMemHostGetDevicePointer(self.hptr, 0), "cuMemHostGetDevicePointer")
+        self.ids = torch.empty((MAX_ROWS, TOP_K), dtype=torch.int32, device=device)
+        self.wts = torch.empty((MAX_ROWS, TOP_K), dtype=torch.float32, device=device)
+        self.rank = idx
+
+        def _log():
+            while True:
+                time.sleep(30)
+                v = list(self.host)
+                by_m = {m: v[2 + m] for m in range(self.n - 2) if v[2 + m]}
+                logger.warning("H54_CHECK dev=%d calls=%d bad=%d by_m=%s", self.rank, v[0], v[1], by_m)
+
+        threading.Thread(target=_log, daemon=True).start()
+
+    def run(self, rt, x, weight, bias, scale, ids_fused, wts_fused) -> None:
+        m = int(x.shape[0])
+        stock_route(rt, x, weight, bias, scale, self.ids, self.wts)
+        _launch(
+            self.kernel,
+            (1, 1, 1),
+            [
+                ctypes.c_void_p(ids_fused.data_ptr()),
+                ctypes.c_void_p(wts_fused.data_ptr()),
+                ctypes.c_void_p(self.ids.data_ptr()),
+                ctypes.c_void_p(self.wts.data_ptr()),
+                ctypes.c_uint32(m),
+                ctypes.c_void_p(int(self.dptr)),
+            ],
+            torch.cuda.current_stream(x.device).cuda_stream,
+        )
