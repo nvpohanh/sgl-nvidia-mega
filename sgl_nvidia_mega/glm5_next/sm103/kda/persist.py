@@ -60,14 +60,24 @@ typedef unsigned short u16;
 #ifndef TT
 #define TT 6
 #endif
-#ifdef C32
+#ifdef PAIR
+#define NCORE (2 * NH)      /* H90: a 2-CTA cluster per head (V rows, AB entries and norm tokens split) */
+#elif defined(C32)
 #define NCORE 32
 #elif NH == 8
 #define NCORE 8            /* H80: TP8, one head per core CTA */
 #else
 #define NCORE 16
 #endif
+#ifdef PAIR
+#define HPC 1
+#define HDONE (2 * NH)      /* heads-done units per launch (each pair CTA adds 1) */
+#define CORE_H0(b) (((b) - NS) >> 1)
+#else
 #define HPC (NH / NCORE)
+#define HDONE NH
+#define CORE_H0(b) (((b) - NS) * HPC)
+#endif
 #define HID 4096
 #define DV 128
 #define DK 128
@@ -159,6 +169,47 @@ static __device__ __forceinline__ void ffma2(float& d0, float& d1, float a0, flo
   asm("{ .reg .b64 ra, rb, rd; mov.b64 ra, {%2, %3}; mov.b64 rb, {%4, %5}; mov.b64 rd, {%0, %1}; fma.rn.f32x2 rd, ra, rb, rd; mov.b64 {%0, %1}, rd; }"
       : "+f"(d0), "+f"(d1) : "f"(a0), "f"(a1), "f"(b0), "f"(b1));
 }
+// ---- H90 helpers ----
+static __device__ __forceinline__ float4 ldr4(const float* p) {
+  float4 v;
+  asm volatile("ld.relaxed.gpu.global.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p) : "memory");
+  return v;
+}
+static __device__ __forceinline__ u32 ldr_u32(const u32* p) {
+  u32 v; asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v;
+}
+// PB: K tagged float4 rows polled together (all loads in flight at once, then only the stale ones re-read)
+template <int K>
+static __device__ __forceinline__ void poll4(float4 (&v)[K], const float* const (&p)[K], u32 tag) {
+#pragma unroll
+  for (int k = 0; k < K; ++k) v[k] = ldr4(p[k]);
+  for (;;) {
+    bool ok = true;
+#pragma unroll
+    for (int k = 0; k < K; ++k) ok = ok && (__float_as_uint(v[k].w) == tag);
+    if (ok) return;
+#pragma unroll
+    for (int k = 0; k < K; ++k) if (__float_as_uint(v[k].w) != tag) v[k] = ldr4(p[k]);
+  }
+}
+static __device__ __forceinline__ float comp3(const float4 v, int c) { return c == 0 ? v.x : (c == 1 ? v.y : v.z); }
+// LON: BF16 sentinel of an On slot not written yet this generation (cvt.rn never yields 0xFFFF)
+#define ON_SENT 0xFFFFu
+static __device__ __forceinline__ bool on_ok(u32 v) { return (v & 0xFFFFu) != ON_SENT && (v >> 16) != ON_SENT; }
+#ifdef PAIR
+static __device__ __forceinline__ u32 cl_rank() { u32 r; asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r)); return r; }
+static __device__ __forceinline__ u32 mapa_u32(u32 a, u32 rank) { u32 r; asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(rank)); return r; }
+static __device__ __forceinline__ void st_async_f32(u32 raddr, float v, u32 rbar) {
+  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%0], %1, [%2];" :: "r"(raddr), "r"(__float_as_uint(v)), "r"(rbar) : "memory");
+}
+static __device__ __forceinline__ void wait_cl(u32 bar) {
+  u32 done = 0;
+  while (!done) asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(done) : "r"(bar), "r"(0u) : "memory");
+}
+/* permuted chunked-form operand layout: channel e = 4*e4 + c4 -> ((e4*2 + (c4&1))*6 + t)*2 + (c4>>1), so the thread
+   owning the even (x,z) or odd (y,w) accumulator chain of float4 group e4 reads [t, t+1] x [lo, hi] in one LDS.128 */
+#define PIDX(e, t) (((((e) >> 2) * 2 + ((e) & 1)) * 6 + (t)) * 2 + (((e) >> 1) & 1))
+#endif
 
 #ifdef PROF
 #define TSW(k) do { u64 _t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t)); ts[(u64)bid * 16 + (k)] = _t; } while (0)
@@ -217,7 +268,7 @@ struct Args {
   float* ringb; i64 rb_row, rb_h, rb_t;         // [S_ring, NH, L] fp32
   float lower_bound, eps;
   float* P;            // [NQKV, 8] fp32 scratch
-  u16* On;             // [TT, DD] bf16 scratch
+  u16* On;             // [TT, DD] bf16 scratch (LON: [3][6][DD], buffer gen % 3, sentinel-cleared one ahead)
   u16* Y;              // [TT, HID] bf16 out
   int* ctl;            // [0] gen, [1] done, [32] heads done
   int NS;
@@ -229,7 +280,27 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int NS = a.NS;
   int* ctl = a.ctl;
-#ifndef NOTICKET
+#ifdef PAIR
+  // H90: launched in clusters of 2. One ticket per cluster (ctl[4], modulo the cluster count): the first NH
+  // clusters to arrive become the core pairs of heads 0..NH-1, the rest stream (stream bid = 2*(c-NH) + rank).
+  // s_mb: [0] AB entries from the partner, [1] O rows for this CTA's norm tokens from the partner.
+  __shared__ int s_ticket;
+  __shared__ __align__(8) u64 s_mb[2];
+  const u32 crank = cl_rank();
+  if (tid == 0) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(smem_u32(s_mb)) : "memory");
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(smem_u32(s_mb + 1)) : "memory");
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    if (crank == 0) {
+      const int t = (int)atomicInc((unsigned*)(ctl + 4), gridDim.x / 2 - 1);
+      s_ticket = t;
+      asm volatile("st.shared::cluster.s32 [%0], %1;" :: "r"(mapa_u32(smem_u32(&s_ticket), 1u)), "r"(t) : "memory");
+    }
+  }
+  __syncwarp();
+  asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
+  const int bid = s_ticket < NH ? NS + 2 * s_ticket + (int)crank : 2 * (s_ticket - NH) + (int)crank;
+#elif !defined(NOTICKET)
   // Roles by arrival order, not blockIdx: when a co-running kernel (the AR+mHC cluster kernel, 221 regs x 256
   // threads) holds part of the SMs, the CTAs that become resident first take the core roles (their weight preload
   // runs under the boundary), and the rest stream. ctl[2] counts modulo gridDim.x, so it needs no reset.
@@ -560,8 +631,40 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         const int jo = j - my, ti = jo / NKO, kco = jo % NKO;
         if (jo == 0) {
 #define ORS (DD + 8)
+#ifdef LON
+          // H90: each warp polls its own heads' On rows (Lamport sentinel, buffer gen % 3) straight into registers:
+          // no heads-done flag, no TMA round trip, and a warp starts as soon as its heads are normed.
+          {
+            const u16* onb = a.On + (u64)(gen % 3) * 6 * DD;
+#pragma unroll
+            for (int k2 = 0; k2 < NKO; ++k2)
+#pragma unroll
+              for (int s = 0; s < 8; ++s) {
+                if (g < TT) { const u32* xr = (const u32*)(onb + (u64)g * DD + (k2 * 8 + warp) * 128 + 16 * s); xo0[k2][s] = ldr_u32(xr + q); xo1[k2][s] = ldr_u32(xr + 4 + q); }
+                else { xo0[k2][s] = 0u; xo1[k2][s] = 0u; }
+              }
+            for (;;) {
+              bool ok = true;
+#pragma unroll
+              for (int k2 = 0; k2 < NKO; ++k2)
+#pragma unroll
+                for (int s = 0; s < 8; ++s) ok = ok && on_ok(xo0[k2][s]) && on_ok(xo1[k2][s]);
+              if (ok) break;
+#pragma unroll
+              for (int k2 = 0; k2 < NKO; ++k2)
+#pragma unroll
+                for (int s = 0; s < 8; ++s) {
+                  const u32* xr = (const u32*)(onb + (u64)g * DD + (k2 * 8 + warp) * 128 + 16 * s);
+                  if (!on_ok(xo0[k2][s])) xo0[k2][s] = ldr_u32(xr + q);
+                  if (!on_ok(xo1[k2][s])) xo1[k2][s] = ldr_u32(xr + 4 + q);
+                }
+            }
+            __syncwarp();
+            TS(5);
+          }
+#else
           if (tid == 0) {
-            spin_ge(ctl + 32, NH * (gen + 1));
+            spin_ge(ctl + 32, HDONE * (gen + 1));
             asm volatile("fence.proxy.async.global;" ::: "memory");
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             const u32 ob = smem_u32(obar);
@@ -579,6 +682,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
               if (g < TT) { const u32* xr = (const u32*)(xs + g * ORS + (k2 * 8 + warp) * 128 + 16 * s); xo0[k2][s] = xr[q]; xo1[k2][s] = xr[4 + q]; }
               else { xo0[k2][s] = 0u; xo1[k2][s] = 0u; }
             }
+#endif
         }
 #define MMA_KO(KK) _Pragma("unroll") for (int s = 0; s < 8; ++s) { u32 a0, a1, a2, a3; LDM4(a0, a1, a2, a3, abase + 32 * s); \
           MMA(c, a0, a1, a2, a3, xo0[KK][s], xo1[KK][s]); }
@@ -615,9 +719,9 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       }
     }
     TS(7);
-  } else if (warp < 8 && (bid - NS) * HPC < NH) {
-    // ======================= core CTA: heads h0 .. h0+HPC-1 =======================
-    const int h0 = (bid - NS) * HPC;
+  } else if (warp < 8 && CORE_H0(bid) < NH) {
+    // ======================= core CTA: heads h0 .. h0+HPC-1 (PAIR: half of head h0) =======================
+    const int h0 = CORE_H0(bid);
     float* s_fa = (float*)smem;                       // [TT][128]
     float* s_ga = s_fa + 6 * 128;                     // [TT][128]
     float* hb = s_ga + 6 * 128;                       // per-head blocks
@@ -635,11 +739,19 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #define S_RED(hh) (S_BETA(hh) + 8)                    /* [4][36] */
     u16* s_wfb = (u16*)(hb + HPC * HBLK);             // [HPC][128][WRS]
     u16* s_wgb = s_wfb + HPC * 128 * WRS;
-    const int j = tid >> 1, half = tid & 1;
+    (void)s_wgb; (void)s_ga;
+#ifdef LON
+    u16* onb = a.On + (u64)(gen % 3) * 6 * DD;
+    u16* onc = a.On + (u64)((gen + 1) % 3) * 6 * DD;
+#else
+    u16* onb = a.On;
+#endif
     for (int i = tid; i < HPC * 128 * 16; i += 256) {
       const int r = i >> 4, cc = i & 15;
       *(uint4*)(s_wfb + r * WRS + cc * 8) = __ldg((const uint4*)(a.Wfb + ((u64)h0 * 128 + r) * 128) + cc);
+#ifndef GOFF
       *(uint4*)(s_wgb + r * WRS + cc * 8) = __ldg((const uint4*)(a.Wgb + ((u64)h0 * 128 + r) * 128) + cc);
+#endif
     }
     float dtr[HPC][2], Ah[HPC], nw[4];
 #pragma unroll
@@ -655,13 +767,245 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     TS(2);
     const int slot = __ldcg(a.slots), srow = __ldcg(a.srows), rrow = __ldcg(a.rrows);
     const bool padded = slot < 0 || srow < 0 || rrow < 0;
+#ifdef PAIR
+    // ---------------- H90 pair: this CTA = rank cr of head h0 ----------------
+    const int cr = (bid - NS) & 1;
+    const int tk0 = cr * 3, ntk = cr == 0 ? (TT < 3 ? TT : 3) : TT - 3;   // this CTA's norm tokens
+    const u32 peer = (u32)(cr ^ 1);
+    if (padded) {
+      for (int i = tid; i < ntk * 128; i += 256) {
+        const int t = tk0 + i / 128, cc = i % 128;
+        onb[(u64)t * DD + h0 * 128 + cc] = 0;
+      }
+#ifdef LON
+      for (int i = tid; i < 3 * 128; i += 256) onc[(u64)(tk0 + i / 128) * DD + h0 * 128 + (i % 128)] = (u16)ON_SENT;
+#endif
+      SYNC();
+#ifndef LON
+      if (tid == 0) red_release_add(ctl + 32, 1);
+#endif
+    } else {
+    const int cntA = cr == 0 ? NABH : NAB - NABH, cntB = NAB - cntA;   // own / partner AB entries
+    if (tid == 0) {
+      asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(smem_u32(s_mb)), "r"((u32)(cntB * 4)) : "memory");
+      asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(smem_u32(s_mb + 1)), "r"((u32)(ntk * 64 * 4)) : "memory");
+    }
+    // thread = (V row jl of this CTA's 64, K-interleave half, accumulator comp: even (x,z) / odd (y,w) lanes of a float4)
+    const int comp = tid & 1, half = (tid >> 1) & 1, jl = tid >> 2, j = cr * 64 + jl;
+    float S[32];
+    {
+      const float4* sp = (const float4*)(a.state + (u64)slot * a.st_slot + ((u64)h0 * DV + j) * DK);
+#pragma unroll
+      for (int i = 0; i < 16; ++i) { const float4 v = __ldcg(sp + 2 * i + half); S[2 * i] = comp ? v.y : v.x; S[2 * i + 1] = comp ? v.w : v.z; }
+    }
+    TS(3);
+    {
+      const float* pp[3]; float4 r[3];
+#pragma unroll
+      for (int i = 0; i < 3; ++i) { const int idx = tid + 256 * i, ii = idx < TT * 128 ? idx : tid; pp[i] = P + (u64)(ROW_FA + (ii & 127)) * 8 + ((ii >> 7) >= 3 ? 4 : 0); }
+      poll4<3>(r, pp, PTAG);
+#pragma unroll
+      for (int i = 0; i < 3; ++i) { const int idx = tid + 256 * i; if (idx < TT * 128) s_fa[idx] = comp3(r[i], (idx >> 7) % 3); }
+    }
+    SYNC();
+    TS(4);
+    {
+      float cf[4] = {0.f, 0.f, 0.f, 0.f};
+      const u32 fb = smem_u32(s_wfb + (warp * 16 + (lane & 15)) * WRS + (lane >> 4) * 8);
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        u32 a0, a1, a2, a3, x0 = 0u, x1 = 0u;
+        if (g < TT) { const int e = ks * 16 + 2 * q; x0 = pack2(s_fa[g * 128 + e], s_fa[g * 128 + e + 1]); x1 = pack2(s_fa[g * 128 + e + 8], s_fa[g * 128 + e + 9]); }
+        LDM4(a0, a1, a2, a3, fb + 32 * ks);
+        MMA(cf, a0, a1, a2, a3, x0, x1);
+      }
+      float* gp = a.ringg + rrow * a.rg_row + h0 * a.rg_h;
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int ch = warp * 16 + g + (r >> 1) * 8, t = 2 * q + (r & 1);
+        if (t < TT) {
+          const float gv = sigm(Ah[0] * (bfr(cf[r]) + dtr[0][r >> 1]));
+          const float ld = a.lower_bound * gv;
+          S_DEC(0)[t * 128 + ch] = __expf(ld);
+          if (cr == 0) gp[t * a.rg_t + ch] = ld;
+        }
+      }
+    }
+    TS(5);
+    TS(6);
+    {
+      const int cc = tid & 127, isk = tid >> 7;
+      const int ch = (isk ? DD : 0) + h0 * 128 + cc;
+      const float* pp[2] = {P + (u64)ch * 8, P + (u64)ch * 8 + 4}; float4 r[2];
+      poll4<2>(r, pp, PTAG);
+      float* dst = isk ? S_K(0) : S_Q(0);
+      const float vv[6] = {r[0].x, r[0].y, r[0].z, r[1].x, r[1].y, r[1].z};
+#pragma unroll
+      for (int t = 0; t < TT; ++t) dst[t * 128 + cc] = vv[t];
+    }
+    SYNC();
+    for (int task = warp; task < 2 * TT; task += 8) {
+      const int tk = task;
+      float* v = (tk < TT ? S_Q(0) : S_K(0)) + (tk % TT) * 128;
+      float ss = 0.f;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) { const float a_ = v[lane + 32 * e]; ss += a_ * a_; }
+#pragma unroll
+      for (int off = 16; off; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+      const float inv = rsqrt_fast(ss + 1e-6f) * (tk < TT ? 0.08838834764831845f : 1.f);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) v[lane + 32 * e] *= inv;
+    }
+    SYNC();
+    TS(7);
+    {
+      // chunked form: per channel e: Dc_t k_t, Dc_t q_t (permuted, part 0) and this CTA's AB entries (half sp each)
+      const int e = tid & 127, sp = tid >> 7;
+      float* kdp = S_KQD(0); float* qdp = S_KQD(0) + 6 * 128;
+      float dd[TT], kk[TT], qq[TT], dc = 1.f;
+#pragma unroll
+      for (int t = 0; t < TT; ++t) { dd[t] = S_DEC(0)[t * 128 + e]; kk[t] = S_K(0)[t * 128 + e]; qq[t] = S_Q(0)[t * 128 + e]; }
+#pragma unroll
+      for (int t = 0; t < TT; ++t) { dc *= dd[t]; if (sp == 0) { kdp[PIDX(e, t)] = dc * kk[t]; qdp[PIDX(e, t)] = dc * qq[t]; } }
+      float ab[NAB];
+      int n = 0;
+#pragma unroll
+      for (int s0 = 0; s0 < TT; ++s0) {
+        float r = 1.f;
+#pragma unroll
+        for (int t = s0; t < TT; ++t) {
+          if (t > s0) r *= dd[t];
+          const float ks = kk[s0] * r;
+          if (t > s0) ab[n++] = ks * kk[t];
+          ab[n++] = ks * qq[t];
+        }
+      }
+      const int nq = (cntA + 1) / 2, lo = cr * NABH + sp * nq, hi = sp ? cr * NABH + cntA : lo + nq;
+#pragma unroll
+      for (int idx = 0; idx < NAB; ++idx) {
+        if (idx >= lo && idx < hi) {
+          float v = ab[idx];
+#pragma unroll
+          for (int off = 16; off; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+          if (lane == 0) S_RED(0)[(warp & 3) * 36 + idx] = v;
+        }
+      }
+    }
+    SYNC();
+    TS(13);
+    if (tid < cntA) {
+      const int i = cr * NABH + tid;
+      const float v = (S_RED(0)[i] + S_RED(0)[36 + i]) + (S_RED(0)[72 + i] + S_RED(0)[108 + i]);
+      int n = 0, slot_ = 0;
+      for (int s0 = 0; s0 < TT; ++s0)
+        for (int t = s0; t < TT; ++t) {
+          if (t > s0) { if (n == i) slot_ = t * 6 + s0; ++n; }
+          if (n == i) slot_ = 36 + t * 6 + s0; ++n;
+        }
+      S_AB(0)[slot_] = v;
+      st_async_f32(mapa_u32(smem_u32(S_AB(0) + slot_), peer), v, mapa_u32(smem_u32(s_mb), peer));
+    }
+    TS(14);
+    // U_t, O_t: this thread's accumulator chain (comp) over its K half, then comp and half partners (same order)
+    float U[TT], O[TT];
+    {
+#pragma unroll
+      for (int t = 0; t < TT; ++t) { U[t] = 0.f; O[t] = 0.f; }
+      const float* kdp = S_KQD(0); const float* qdp = S_KQD(0) + 6 * 128;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        const float s0 = S[2 * i], s1 = S[2 * i + 1];
+        const float4* kp4 = (const float4*)(kdp + ((2 * i + half) * 2 + comp) * 12);
+        const float4* qp4 = (const float4*)(qdp + ((2 * i + half) * 2 + comp) * 12);
+#pragma unroll
+        for (int tp = 0; tp < 3; ++tp) {
+          if (2 * tp < TT) {
+            const float4 kv = kp4[tp], qv = qp4[tp];
+            ffma2(U[2 * tp], O[2 * tp], s0, s0, kv.x, qv.x); ffma2(U[2 * tp], O[2 * tp], s1, s1, kv.y, qv.y);
+            if (2 * tp + 1 < TT) { ffma2(U[2 * tp + 1], O[2 * tp + 1], s0, s0, kv.z, qv.z); ffma2(U[2 * tp + 1], O[2 * tp + 1], s1, s1, kv.w, qv.w); }
+          }
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < TT; ++t) {
+        const float u = U[t] + __shfl_xor_sync(0xffffffffu, U[t], 1), o = O[t] + __shfl_xor_sync(0xffffffffu, O[t], 1);
+        U[t] = u + __shfl_xor_sync(0xffffffffu, u, 2); O[t] = o + __shfl_xor_sync(0xffffffffu, o, 2);
+      }
+    }
+    TS(11);
+    SYNC();
+    wait_cl(smem_u32(s_mb));
+    TS(8);
+    {
+      const int ch = 2 * DD + h0 * 128 + j;
+      const float* pp[4] = {P + (u64)ch * 8, P + (u64)ch * 8 + 4, P + (u64)(ROW_BETA + h0) * 8, P + (u64)(ROW_BETA + h0) * 8 + 4};
+      float4 r[4];
+      poll4<4>(r, pp, PTAG);
+      const float vv[6] = {r[0].x, r[0].y, r[0].z, r[1].x, r[1].y, r[1].z};
+      const float bt[6] = {r[2].x, r[2].y, r[2].z, r[3].x, r[3].y, r[3].z};
+      const float* ab = S_AB(0);
+      float dl[TT];
+      const u32 ro = mapa_u32(smem_u32(S_O(0) + j), peer), rbar = mapa_u32(smem_u32(s_mb + 1), peer);
+#pragma unroll
+      for (int t = 0; t < TT; ++t) {
+        float ut = U[t];
+#pragma unroll
+        for (int s0 = 0; s0 < t; ++s0) ut += dl[s0] * ab[t * 6 + s0];
+        dl[t] = (vv[t] - ut) * bt[t];
+        float ot = O[t];
+#pragma unroll
+        for (int s0 = 0; s0 <= t; ++s0) ot += dl[s0] * ab[36 + t * 6 + s0];
+        if ((tid & 3) == 0) {
+          if ((t >= 3) == (cr == 1)) S_O(0)[t * 128 + j] = ot;
+          else st_async_f32(ro + (u32)(t * 128 * 4), ot, rbar);
+        }
+      }
+    }
+#ifdef GOFF
+    asm volatile("bar.sync 7, 320;" ::: "memory");
+#else
+    SYNC();
+#endif
+    wait_cl(smem_u32(s_mb + 1));
+    TS(9);
+    for (int task = warp; task < ntk; task += 8) {
+      const int t = tk0 + task;
+      float ss = 0.f;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) { const float a_ = S_O(0)[t * 128 + lane + 32 * e]; ss += a_ * a_; }
+#pragma unroll
+      for (int off = 16; off; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+      const float inv = rsqrt_fast(ss * (1.f / 128.f) + a.eps);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const int cc = lane + 32 * e;
+        onb[(u64)t * DD + h0 * 128 + cc] = f2bf(S_O(0)[t * 128 + cc] * inv * nw[e] * S_OG(0)[t * 128 + cc]);
+      }
+    }
+    TS(15);
+#ifdef LON
+    for (int i = tid; i < 3 * 128; i += 256) onc[(u64)(tk0 + i / 128) * DD + h0 * 128 + (i % 128)] = (u16)ON_SENT;
+#else
+    SYNC();
+    if (tid == 0) red_release_add(ctl + 32, 1);
+#endif
+    TS(10);
+    }
+#else
+    // ---------------- one CTA per HPC heads ----------------
+    const int j = tid >> 1, half = tid & 1;
     if (padded) {
       for (int i = tid; i < TT * HPC * 128; i += 256) {
         const int t = i / (HPC * 128), cc = i % (HPC * 128);
-        a.On[(u64)t * DD + h0 * 128 + cc] = 0;
+        onb[(u64)t * DD + h0 * 128 + cc] = 0;
       }
+#ifdef LON
+      for (int i = tid; i < 6 * HPC * 128; i += 256) onc[(u64)(i / (HPC * 128)) * DD + h0 * 128 + i % (HPC * 128)] = (u16)ON_SENT;
+#endif
       SYNC();
+#ifndef LON
       if (tid == 0) red_release_add(ctl + 32, HPC);
+#endif
     } else {
     // committed state rows (V row j, K interleave half) in registers, read after the dependency wait
     float S[HPC][64];
@@ -672,6 +1016,38 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       for (int i = 0; i < 16; ++i) { float4 v = __ldcg(sp + 2 * i + half); S[hh][4*i] = v.x; S[hh][4*i+1] = v.y; S[hh][4*i+2] = v.z; S[hh][4*i+3] = v.w; }
     }
     TS(3);
+#ifdef PB
+    {
+#ifdef GOFF
+      const float* pp[3]; float4 r[3];
+#else
+      const float* pp[6]; float4 r[6];
+#endif
+#pragma unroll
+      for (int i = 0; i < 3; ++i) {
+        const int idx = tid + 256 * i, ii = idx < TT * 128 ? idx : tid, o4 = (ii >> 7) >= 3 ? 4 : 0;
+        pp[i] = P + (u64)(ROW_FA + (ii & 127)) * 8 + o4;
+#ifndef GOFF
+        pp[3 + i] = P + (u64)(ROW_GA + (ii & 127)) * 8 + o4;
+#endif
+      }
+#ifdef GOFF
+      poll4<3>(r, pp, PTAG);
+#else
+      poll4<6>(r, pp, PTAG);
+#endif
+#pragma unroll
+      for (int i = 0; i < 3; ++i) {
+        const int idx = tid + 256 * i;
+        if (idx < TT * 128) {
+          s_fa[idx] = comp3(r[i], (idx >> 7) % 3);
+#ifndef GOFF
+          s_ga[idx] = comp3(r[3 + i], (idx >> 7) % 3);
+#endif
+        }
+      }
+    }
+#else
     {
       float v[3], w[3];
 #pragma unroll
@@ -679,6 +1055,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #pragma unroll
       for (int i = 0; i < 3; ++i) { const int idx = tid + 256 * i; if (idx < TT * 128) { s_fa[idx] = v[i]; s_ga[idx] = w[i]; } }
     }
+#endif
     SYNC();
     TS(4);
     // forget gate on tensor cores: warp w -> channels 16w..16w+15 of each head, tokens as N
@@ -705,6 +1082,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         }
       }
     }
+#ifndef GOFF
     // output gate (tensor cores): sigmoid(BF16(g_a . g_b))
 #pragma unroll
     for (int hh = 0; hh < HPC; ++hh) {
@@ -723,15 +1101,22 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         if (t < TT) S_OG(hh)[t * 128 + ch] = sigm(bfr(cg[r]));
       }
     }
+#endif
     TS(5);
     TS(6);
 #pragma unroll
     for (int hh = 0; hh < HPC; ++hh) {   // q (tid < 128) / k (tid >= 128) channel, post conv+SiLU from the stream epilogue
       const int cc = tid & 127, isk = tid >> 7;
       const int ch = (isk ? DD : 0) + (h0 + hh) * 128 + cc;
+#ifdef PB
+      const float* pp[2] = {P + (u64)ch * 8, P + (u64)ch * 8 + 4}; float4 r[2];
+      poll4<2>(r, pp, PTAG);
+      const float vv[6] = {r[0].x, r[0].y, r[0].z, r[1].x, r[1].y, r[1].z};
+#else
       float4 v0, v1; LDP2(v0, v1, P + (u64)ch * 8);
-      float* dst = isk ? S_K(hh) : S_Q(hh);
       const float vv[6] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y};
+#endif
+      float* dst = isk ? S_K(hh) : S_Q(hh);
 #pragma unroll
       for (int t = 0; t < TT; ++t) dst[t * 128 + cc] = vv[t];
     }
@@ -773,6 +1158,18 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
             ab[n++] = ks * qq[t];
           }
         }
+#ifdef PB
+        // static register indexing (warp-uniform entry range per part): the same reductions, no local-memory array
+#pragma unroll
+        for (int idx = 0; idx < NAB; ++idx) {
+          if ((idx >= NABH) == (part == 1)) {
+            float v = ab[idx];
+#pragma unroll
+            for (int off = 16; off; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+            if (lane == 0) S_RED(hh)[(warp & 3) * 36 + idx] = v;
+          }
+        }
+#else
 #pragma unroll
         for (int i = 0; i < NABH; ++i) {
           const int idx = part ? NABH + i : i;
@@ -783,6 +1180,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
             if (lane == 0) S_RED(hh)[(warp & 3) * 36 + idx] = v;
           }
         }
+#endif
       }
     }
     SYNC();
@@ -824,17 +1222,29 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       for (int t = 0; t < TT; ++t) { U[hh][t] += __shfl_xor_sync(0xffffffffu, U[hh][t], 1); O[hh][t] += __shfl_xor_sync(0xffffffffu, O[hh][t], 1); }
     }
     TS(11);
+#ifdef PB
+    SYNC();   // H90: S_AB is written by warps 0-1 above and read by every warp below
+#else
     __syncwarp();
+#endif
     TS(8);
     float dl[HPC][TT];
 #pragma unroll
     for (int hh = 0; hh < HPC; ++hh) {
       const int ch = 2 * DD + (h0 + hh) * 128 + j;
+#ifdef PB
+      const float* pp[4] = {P + (u64)ch * 8, P + (u64)ch * 8 + 4, P + (u64)(ROW_BETA + h0 + hh) * 8, P + (u64)(ROW_BETA + h0 + hh) * 8 + 4};
+      float4 r[4];
+      poll4<4>(r, pp, PTAG);
+      const float vv[6] = {r[0].x, r[0].y, r[0].z, r[1].x, r[1].y, r[1].z};
+      const float bt[6] = {r[2].x, r[2].y, r[2].z, r[3].x, r[3].y, r[3].z};
+#else
       float4 v0, v1; LDP2(v0, v1, P + (u64)ch * 8);
       const float vv[6] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y};
-      const float* ab = S_AB(hh);
       float4 b0v, b1v; LDP2(b0v, b1v, P + (u64)(ROW_BETA + h0 + hh) * 8);
       const float bt[6] = {b0v.x, b0v.y, b0v.z, b0v.w, b1v.x, b1v.y};
+#endif
+      const float* ab = S_AB(hh);
 #pragma unroll
       for (int t = 0; t < TT; ++t) {
         float ut = U[hh][t];
@@ -847,7 +1257,11 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         if (half == 0) S_O(hh)[t * 128 + j] = ot;
       }
     }
+#ifdef GOFF
+    asm volatile("bar.sync 7, 320;" ::: "memory");
+#else
     SYNC();
+#endif
     TS(9);
     // gated RMSNorm per (head, token); write On; release the head flags
     for (int task = warp; task < TT * HPC; task += 8) {
@@ -861,15 +1275,69 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
         const int cc = lane + 32 * e;
-        a.On[(u64)t * DD + (h0 + hh) * 128 + cc] = f2bf(S_O(hh)[t * 128 + cc] * inv * nw[e] * S_OG(hh)[t * 128 + cc]);
+        onb[(u64)t * DD + (h0 + hh) * 128 + cc] = f2bf(S_O(hh)[t * 128 + cc] * inv * nw[e] * S_OG(hh)[t * 128 + cc]);
       }
     }
     TS(15);
+#ifdef LON
+    for (int i = tid; i < 6 * HPC * 128; i += 256) onc[(u64)(i / (HPC * 128)) * DD + h0 * 128 + i % (HPC * 128)] = (u16)ON_SENT;
+#else
     SYNC();
     if (tid == 0) red_release_add(ctl + 32, HPC);
+#endif
     TS(10);
     }
+#endif
   }
+#ifdef GOFF
+  else if (warp < 10 && bid >= NS && CORE_H0(bid) < NH) {
+    // ======================= H90 GOFF: warps 8-9 of a core CTA compute the output gate off the critical path ====
+    const int h0 = CORE_H0(bid), wl = warp - 8, tl = tid - 256;
+    float* s_ga = (float*)smem + 6 * 128;
+    float* hb = s_ga + 6 * 128;
+    u16* s_wgb = (u16*)(hb + HPC * HBLK) + HPC * 128 * WRS;
+    for (int i = tl; i < HPC * 128 * 16; i += 64) {
+      const int r = i >> 4, cc = i & 15;
+      *(uint4*)(s_wgb + r * WRS + cc * 8) = __ldg((const uint4*)(a.Wgb + ((u64)h0 * 128 + r) * 128) + cc);
+    }
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    const int slot = __ldcg(a.slots), srow = __ldcg(a.srows), rrow = __ldcg(a.rrows);
+    if (!(slot < 0 || srow < 0 || rrow < 0)) {
+#pragma unroll
+      for (int b2 = 0; b2 < 2; ++b2) {
+        const float* pp[6]; float4 r[6];
+#pragma unroll
+        for (int i = 0; i < 6; ++i) { const int idx = tl + 64 * (6 * b2 + i), ii = idx < TT * 128 ? idx : tl; pp[i] = P + (u64)(ROW_GA + (ii & 127)) * 8 + ((ii >> 7) >= 3 ? 4 : 0); }
+        poll4<6>(r, pp, PTAG);
+#pragma unroll
+        for (int i = 0; i < 6; ++i) { const int idx = tl + 64 * (6 * b2 + i); if (idx < TT * 128) s_ga[idx] = comp3(r[i], (idx >> 7) % 3); }
+      }
+      asm volatile("bar.sync 8, 64;" ::: "memory");
+#pragma unroll
+      for (int hh = 0; hh < HPC; ++hh)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int wb = wl * 4 + k;
+          float cg[4] = {0.f, 0.f, 0.f, 0.f};
+          const u32 gb = smem_u32(s_wgb + (hh * 128 + wb * 16 + (lane & 15)) * WRS + (lane >> 4) * 8);
+#pragma unroll
+          for (int ks = 0; ks < 8; ++ks) {
+            u32 a0, a1, a2, a3, y0 = 0u, y1 = 0u;
+            if (g < TT) { const int e = ks * 16 + 2 * q; y0 = pack2(s_ga[g * 128 + e], s_ga[g * 128 + e + 1]); y1 = pack2(s_ga[g * 128 + e + 8], s_ga[g * 128 + e + 9]); }
+            LDM4(a0, a1, a2, a3, gb + 32 * ks);
+            MMA(cg, a0, a1, a2, a3, y0, y1);
+          }
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            const int ch = wb * 16 + g + (r >> 1) * 8, t = 2 * q + (r & 1);
+            if (t < TT) S_OG(hh)[t * 128 + ch] = sigm(bfr(cg[r]));
+          }
+        }
+      asm volatile("bar.arrive 7, 320;" ::: "memory");
+    }
+  }
+#endif
   // completion: the last CTA resets the done counter and bumps the generation for the next launch
   if (tid == 0) {
     __threadfence();
@@ -885,13 +1353,15 @@ def stream_smem(stages: int, tokens: int) -> int:
 
 
 def ncore_of(defs, heads: int = 16) -> int:
+    if "PAIR" in defs:
+        return 2 * heads
     if "C32" in defs:
         return 32
     return 8 if heads == 8 else 16
 
 
 def core_smem(heads: int, ncore: int) -> int:
-    hpc = heads // ncore
+    hpc = max(1, heads // ncore)
     hblk = 5 * 6 * 128 + 2 * 6 * 128 + 6 * 128 + 128 + 72 + 8 + 4 * 36
     return (2 * 6 * 128 + hpc * hblk) * 4 + 2 * hpc * 128 * 136 * 2 + 64
 
@@ -921,6 +1391,7 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
     stages, flags = _split_defs(defs)
     if "C32" in flags and heads % 32 != 0:
         raise ValueError("C32 needs 32 local heads")
+    check_h90_flags(heads, flags)
     smem = max(stream_smem(stages, tokens), core_smem(heads, ncore_of(flags, heads)))
     if smem > 227 * 1024:
         raise ValueError(f"smem {smem}")
@@ -929,6 +1400,45 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
     opts = ("-std=c++17", f"-DSTAGES={stages}", f"-DNH={heads}", f"-DTT={tokens}") + tuple(f"-D{d}" for d in flags)
     cubin = jit.compile_source(SOURCE, f"h33_kda_persist_h{heads}_t{tokens}_s{stages}{tag}", f"sm_{major}{minor}a", opts)
     return jit.load(cubin, "kda_persist", (THREADS, 1, 1), smem)
+
+
+def check_h90_flags(heads: int, flags) -> None:
+    """H90 options: PB (batched tagged polls, static AB indexing, S_AB barrier), GOFF (output gate on warps 8-9),
+    LON (Lamport On, per-warp o_proj start), PAIR (2-CTA cluster per head; needs PB and GOFF). All bit-exact."""
+    f = set(flags)
+    if "LON" in f and f & {"ASYNCEPI", "DYNT"}:
+        raise ValueError("LON does not support ASYNCEPI / DYNT")
+    if "PAIR" in f:
+        if not {"PB", "GOFF"} <= f:
+            raise ValueError("PAIR needs PB and GOFF")
+        if f & {"C32", "NOTICKET", "ASYNCEPI", "DYNT"} or heads not in (8, 16):
+            raise ValueError("PAIR supports 8 or 16 local heads without C32 / NOTICKET / ASYNCEPI / DYNT")
+
+
+@functools.lru_cache(maxsize=None)
+def pair_grid(device_index: int, heads: int, tokens: int, defs: tuple) -> int:
+    """PAIR: CTAs launched = 2 x the co-resident 2-CTA clusters (all CTAs must be resident: flags, no grid barrier)."""
+    from sgl_nvidia_mega.common import jit
+
+    sms = torch.cuda.get_device_properties(device_index).multi_processor_count
+    k = kernel(device_index, heads, tokens, defs)
+    cu = jit.driver()
+    try:
+        cfg = cu.CUlaunchConfig()
+        cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = sms, 1, 1
+        cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = k.block
+        cfg.sharedMemBytes = k.shared_memory_bytes
+        at = cu.CUlaunchAttribute()
+        at.id = cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+        at.value.clusterDim.x, at.value.clusterDim.y, at.value.clusterDim.z = 2, 1, 1
+        cfg.attrs = [at]
+        cfg.numAttrs = 1
+        (n,) = jit.check(cu.cuOccupancyMaxActiveClusters(k.function, cfg), "cuOccupancyMaxActiveClusters")
+        n = int(n)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("persistent KDA PAIR: max active clusters query failed (%r); assuming %d", e, sms // 2)
+        n = sms // 2
+    return 2 * min(n, sms // 2)
 
 
 class _ArgStruct(ctypes.Structure):
@@ -1000,17 +1510,40 @@ class KdaPersistLayer:
         if profile:
             self.defs = self.defs + ("PROF",)
         _, flags = _split_defs(self.defs)
+        check_h90_flags(H, flags)
+        self.pair = "PAIR" in flags
+        self.lon = "LON" in flags
         self.sms = torch.cuda.get_device_properties(dev).multi_processor_count
-        self.ns = self.sms - ncore_of(flags, H)
+        self.grid = self.sms
+        if self.pair:
+            self.grid = pair_grid(dev.index if dev.index is not None else torch.cuda.current_device(), H, 6, self.defs)
+        self.ns = self.grid - ncore_of(flags, H)
         if self.ns * 3 < HID // 16:
             raise ValueError("too few stream CTAs for the o_proj tiles")
         nq = 3 * D + H + 256
         self.P = torch.zeros(nq, 8, device=dev, dtype=torch.float32)
         self.ctl = torch.zeros(64, device=dev, dtype=torch.int32)
-        self.On = torch.zeros(6, D, device=dev, dtype=torch.bfloat16)
+        if self.lon:
+            # 3 generation buffers, all sentinel (0xFFFF) at start; the kernel clears buffer (gen+1)%3 as it goes
+            self.On3 = torch.full((3, 6, D), -1, device=dev, dtype=torch.int16).view(torch.bfloat16)
+        else:
+            self._on = torch.zeros(6, D, device=dev, dtype=torch.bfloat16)
         self.Y = torch.zeros(6, HID, device=dev, dtype=torch.bfloat16)
         self.ts = torch.zeros(self.sms, 16, device=dev, dtype=torch.int64)
         self._built: set[int] = set()
+
+    def clone_with_defs(self, defs: tuple) -> "KdaPersistLayer":
+        """The same layer's weights in another build (own scratch): H90's in-server bitwise check reference."""
+        return KdaPersistLayer(qkvbfg_weight=self.W, f_b_weight=self.Wfb, g_b_weight=self.Wgb, conv_weight=self.convw,
+                               a_log=self.alog, dt_bias=self.dtb, norm_weight=self.normw, o_proj_weight=self.Wo,
+                               lower_bound=self.lower_bound, eps=self.eps, defs=defs)
+
+    @property
+    def On(self) -> torch.Tensor:
+        """The last launch's normed core output [6, D] (LON: reads the generation counter, so it synchronizes)."""
+        if not self.lon:
+            return self._on
+        return self.On3[(int(self.ctl[0]) - 1) % 3]
 
     def precompile(self, tokens: int) -> None:
         kernel(self.device.index, self.heads, int(tokens), self.defs)
@@ -1063,11 +1596,12 @@ class KdaPersistLayer:
         s.ringg, s.rg_row, s.rg_h, s.rg_t = _ptr(rg), rg.stride(0), rg.stride(1), rg.stride(2)
         s.ringb, s.rb_row, s.rb_h, s.rb_t = _ptr(rb), rb.stride(0), rb.stride(1), rb.stride(2)
         s.lower_bound, s.eps = self.lower_bound, self.eps
-        s.P, s.On, s.Y, s.ctl = _ptr(self.P), _ptr(self.On), _ptr(self.Y), _ptr(self.ctl)
+        s.P, s.On, s.Y, s.ctl = _ptr(self.P), _ptr(self.On3 if self.lon else self._on), _ptr(self.Y), _ptr(self.ctl)
         s.NS, s.ts = self.ns, _ptr(self.ts)
         if stream is None:
             stream = torch.cuda.current_stream().cuda_stream
-        jit.launch(k, (self.sms, 1, 1), [s], stream)
+        # PAIR: the grid is sized on the T=6 build; T=5 needs less shared memory, so at least as many clusters fit
+        jit.launch(k, (self.grid, 1, 1), [s], stream, cluster=(2, 1, 1) if self.pair else None)
         return self.Y[:T]
 
 

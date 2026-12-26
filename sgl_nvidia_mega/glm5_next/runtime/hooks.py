@@ -243,6 +243,11 @@ def register_kda_router(linear_attn_module: Any, router: Any) -> None:
 
 def register_kda_persist(linear_attn_module: Any, layer: Any) -> None:
     _KDA_PERSIST[id(linear_attn_module)] = layer
+    if _KDA_PERSIST_BCHECK:
+        ref = layer.clone_with_defs(tuple(d for d in _KDA_PERSIST_BCHECK.split(",") if d))
+        for t in sorted(layer._built):
+            ref.precompile(t)
+        _KDA_BCHECK_REF[id(linear_attn_module)] = ref
 
 
 def register_draft_rowselect_boundary(attn_boundary: Any) -> None:
@@ -273,6 +278,7 @@ def reset_runtime_state() -> None:
     _KDA_CLUSTER_INPUTS.clear()
     _KDA_CLUSTER_CONSUMED.clear()
     _KDA_PERSIST.clear()
+    _KDA_BCHECK_REF.clear()
     _DRAFT_ROWSELECT_BOUNDARIES.clear()
     _DEFERRED_FFN = None
     _GEMM_PLAN = None
@@ -988,6 +994,8 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
             _kda_persist_check(module, kp, x, ops, forward_batch)
     if _KDA_PERSIST_GCHECK:
         y = _kda_persist_gcheck(module, kp, x, ops, forward_batch)
+    elif _KDA_PERSIST_BCHECK:
+        y = _kda_persist_bcheck(module, kp, x, ops)
     else:
         y = kp.run(x, **ops)
     _record_invocation("kda_persist")
@@ -1048,6 +1056,63 @@ def _kda_persist_gcheck(module: Any, kp: Any, x: torch.Tensor, ops: dict, forwar
     return y
 
 
+# H90: SGLANG_NVIDIA_MEGA_KDA_PERSIST_BCHECK=<defs> (exactness arm only, slower): every verify call, eager or inside
+# the CUDA graph, first runs a second persistent build with <defs> (e.g. the served S4) on the same live inputs,
+# restores the rings and the conv window, then runs the served build, and counts on the device, per layer:
+# [calls, calls with any bitwise difference, differing elements] over Y, the 4 ring rows and the conv window.
+_KDA_PERSIST_BCHECK = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_BCHECK", "").strip()
+_KDA_BCHECK_REF: dict[int, Any] = {}
+_KDA_BCHECK_STATS: dict[int, Any] = {}
+
+
+def _kda_persist_bcheck(module: Any, kp: Any, x: torch.Tensor, ops: dict) -> torch.Tensor:
+    ref = _KDA_BCHECK_REF.get(id(module))
+    if ref is None:
+        return kp.run(x, **ops)
+    T = int(x.shape[0])
+    rawv, rawk, rg, rb = ops["rings"]
+    rr = ops["ring_rows"].long().clamp(min=0)[:1]
+    sr = ops["scratch_rows"].long().clamp(min=0)[:1]
+    cw = ops["conv_window"]
+    saved = [t.index_select(0, rr) for t in (rawv, rawk, rg, rb)] + [cw.index_select(0, sr)]
+    y_ref = ref.run(x, **ops)
+    want = [t.index_select(0, rr)[:, :, :T] for t in (rawv, rawk, rg, rb)] + [cw.index_select(0, sr)[:, :T]]
+    for t, sv in zip((rawv, rawk, rg, rb), saved[:4]):
+        t.index_copy_(0, rr, sv)
+    cw.index_copy_(0, sr, saved[4])
+    y = kp.run(x, **ops)
+    got = [t.index_select(0, rr)[:, :, :T] for t in (rawv, rawk, rg, rb)] + [cw.index_select(0, sr)[:, :T]]
+    st = _KDA_BCHECK_STATS.get(id(module))
+    if st is None and torch.cuda.is_current_stream_capturing():
+        return y
+    if st is None:
+        st = _KDA_BCHECK_STATS[id(module)] = torch.zeros(3, dtype=torch.float64, device=x.device)
+        _kda_gcheck_start_reporter(x.device)
+
+    def bits(t):
+        return t.view(torch.int16) if t.element_size() == 2 else t.view(torch.int32)
+
+    diff = (bits(y) != bits(y_ref)).sum()
+    for g_, w_ in zip(got, want):
+        diff = diff + (bits(g_.contiguous()) != bits(w_.contiguous())).sum()
+    st[0] += 1
+    st[1] += (diff > 0).double()
+    st[2] += diff.double()
+    return y
+
+
+def _kda_bcheck_report() -> None:
+    if not _KDA_BCHECK_STATS:
+        return
+    tab = torch.stack([t.clone() for t in list(_KDA_BCHECK_STATS.values())]).cpu()
+    n = tab[:, 0]
+    if float(n.sum()) == 0:
+        return
+    logger.info("NVIDIA megakernel: kda_persist bcheck (H90, vs %s) %d layers calls %d..%d | calls with a bitwise "
+                "difference %d | differing elements %d", _KDA_PERSIST_BCHECK, tab.shape[0], int(n.min()), int(n.max()),
+                int(tab[:, 1].sum()), int(tab[:, 2].sum()))
+
+
 def _kda_gcheck_start_reporter(device: torch.device) -> None:
     """Decode (and piecewise prefill) run as CUDA graphs, so no eager forward reads the stats: a daemon thread
     copies them on its own stream every 20 s (a racy read of monitoring counters, harmless)."""
@@ -1066,6 +1131,7 @@ def _kda_gcheck_start_reporter(device: torch.device) -> None:
             try:
                 with torch.cuda.stream(side):
                     _kda_gcheck_report(force=True)
+                    _kda_bcheck_report()
             except Exception as e:  # noqa: BLE001
                 logger.info("NVIDIA megakernel: kda_persist gcheck reporter: %r", e)
 
