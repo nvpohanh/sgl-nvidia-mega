@@ -126,10 +126,17 @@ static __device__ __forceinline__ void st_release(int* p, int v) {
 static __device__ __forceinline__ void spin_ge(const int* p, int target) {
   while (ld_acquire(p) < target) { __nanosleep(32); }
 }
+// H90 tear fix: ptxas narrows a v4 tagged load to scalar loads when lanes are dead (e.g. T=5 drops .x/.z),
+// so the tag no longer guards the data. Fold every lane into the tag test through a runtime zero ptxas cannot
+// fold (dynamic smem < 2 GB), which keeps the load one 16-B LDG.128; values are unchanged.
+static __device__ __forceinline__ u32 rt_zero() { u32 v; asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(v)); return v >> 31; }
+static __device__ __forceinline__ u32 tagw(const float4 v, u32 z0) {
+  return __float_as_uint(v.w) ^ ((__float_as_uint(v.x) | __float_as_uint(v.y) | __float_as_uint(v.z)) & z0);
+}
 static __device__ __forceinline__ float4 ld_tag4(const float* p, u32 tag) {
-  float4 v;
+  float4 v; const u32 z0 = rt_zero();
   do { asm volatile("ld.relaxed.gpu.global.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p) : "memory"); }
-  while (__float_as_uint(v.w) != tag);
+  while (tagw(v, z0) != tag);
   return v;
 }
 static __device__ __forceinline__ float ld_tag1(const float* p, int t, u32 tag) {
@@ -183,13 +190,14 @@ template <int K>
 static __device__ __forceinline__ void poll4(float4 (&v)[K], const float* const (&p)[K], u32 tag) {
 #pragma unroll
   for (int k = 0; k < K; ++k) v[k] = ldr4(p[k]);
+  const u32 z0 = rt_zero();
   for (;;) {
     bool ok = true;
 #pragma unroll
-    for (int k = 0; k < K; ++k) ok = ok && (__float_as_uint(v[k].w) == tag);
+    for (int k = 0; k < K; ++k) ok = ok && (tagw(v[k], z0) == tag);
     if (ok) return;
 #pragma unroll
-    for (int k = 0; k < K; ++k) if (__float_as_uint(v[k].w) != tag) v[k] = ldr4(p[k]);
+    for (int k = 0; k < K; ++k) if (tagw(v[k], z0) != tag) v[k] = ldr4(p[k]);
   }
 }
 static __device__ __forceinline__ float comp3(const float4 v, int c) { return c == 0 ? v.x : (c == 1 ? v.y : v.z); }
