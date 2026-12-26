@@ -46,7 +46,7 @@ DK, DV, HID = 128, 128, 4096
 KC = 1024
 NKC = HID // KC
 THREADS = 320
-SUPPORTED_HEADS = (16, 32)
+SUPPORTED_HEADS = (8, 16, 32)
 SUPPORTED_TOKENS = (5, 6)
 
 SOURCE = r"""
@@ -62,6 +62,8 @@ typedef unsigned short u16;
 #endif
 #ifdef C32
 #define NCORE 32
+#elif NH == 8
+#define NCORE 8            /* H80: TP8, one head per core CTA */
 #else
 #define NCORE 16
 #endif
@@ -74,7 +76,17 @@ typedef unsigned short u16;
 #define KC 1024
 #define NKC (HID / KC)
 #define NKO (DD / KC)
+#if NQKV % 16
+/* H80 (NH = 8): NQKV = 3336 is not a multiple of 16: the last tile is half rows past the weight (clamped loads,
+   no epilogue); beta / f_a / g_a share tiles (the epilogue is per row). */
+#define NTILE ((NQKV + 15) / 16)
+#define ROW_OK(r) ((r) < NQKV)
+#define SRC_ROW(r) ((r) < NQKV ? (r) : NQKV - 1)
+#else
 #define NTILE (NQKV / 16)
+#define ROW_OK(r) true
+#define SRC_ROW(r) (r)
+#endif
 #define ROWB (KC * 2 + 16)
 #define STB (16 * ROWB)
 #ifndef STAGES
@@ -162,6 +174,14 @@ static __device__ __forceinline__ void ffma2(float& d0, float& d1, float a0, flo
 #define T_BETA (ROW_BETA / 16)
 #define NBT (NH / 16)
 static __device__ __forceinline__ int tile_of(int o) {
+#if NH % 16
+  /* H80: beta + f_a + g_a rows [3*DD, NQKV) first (they share tiles), then k,q per head, then v chunk-major */
+  if (o < NTILE - T_BETA) return T_BETA + o;
+  o -= NTILE - T_BETA;
+  if (o < NH * 16) { int h = o >> 4, r = o & 15; return r < 8 ? (DD / 16) + h * 8 + r : h * 8 + (r - 8); }
+  o -= NH * 16;
+  { int c = o / NH, h = o % NH; return (2 * DD) / 16 + h * 8 + c; }
+#endif
   if (o < 8) return T_FA + o;
   o -= 8;
   if (o < 8) return T_GA + o;
@@ -296,7 +316,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
           if (lane == 0) tq[jt & 7] = (jt << 16) | tcur;
         }
         const u16* src;
-        if (tiles) src = a.W + (u64)(tcur * 16 + lane) * HID + kc * KC;
+        if (tiles) src = a.W + (u64)SRC_ROW(tcur * 16 + lane) * HID + kc * KC;
         else { const int task = bid + (jo / NKO) * NS; src = a.Wo + (u64)(task * 16 + lane) * DD + (jo % NKO) * KC; ++jo; }
         if (lane == 0) asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(fb), "r"((u32)(16 * KC * 2)) : "memory");
         __syncwarp();
@@ -321,7 +341,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         const int b = j % STAGES;
         if (j >= STAGES) wait_parity(smem_u32(empty + b), (u32)(((j / STAGES) - 1) & 1));
         const u16* src;
-        if (j < my) { const int t = tile_of(bid + (j / NKC) * NS); src = a.W + (u64)(t * 16 + lane) * HID + (j % NKC) * KC; }
+        if (j < my) { const int t = tile_of(bid + (j / NKC) * NS); src = a.W + (u64)SRC_ROW(t * 16 + lane) * HID + (j % NKC) * KC; }
         else { const int jo = j - my, task = bid + (jo / NKO) * NS; src = a.Wo + (u64)(task * 16 + lane) * DD + (jo % NKO) * KC; }
         const u32 fb = smem_u32(full + b);
         if (lane == 0) asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(fb), "r"((u32)(16 * KC * 2)) : "memory");
@@ -349,7 +369,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     // tile epilogue for one 16-row tile (rows t16*16 + r): BF16 round, conv(4)+SiLU / sigmoid / raw,
     // ring + conv-window side effects, tagged P store. `sum6` = this lane's row's TT token sums.
 #define EPI_ROW(ROW, SUMS, CW, CH) do { \
-      const int row_ = (ROW); float raw_[6], out_[6]; \
+      const int row_ = (ROW); float raw_[6], out_[6]; if (!ROW_OK(row_)) break; \
       _Pragma("unroll") for (int k = 0; k < 6; ++k) { raw_[k] = k < TT ? bfr(SUMS[k]) : 0.f; out_[k] = 0.f; } \
       if (row_ < 3 * DD) { \
         const float seq_[9] = {CH[0], CH[1], CH[2], raw_[0], raw_[1], raw_[2], raw_[3], raw_[4], raw_[5]}; \
@@ -864,8 +884,10 @@ def stream_smem(stages: int, tokens: int) -> int:
     return stages * 16 * (KC * 2 + 16) + 2 * 8 * 16 * 8 * 4 + tokens * (HID + 8) * 2 + 16 * stages + 8 * NKC + 16 + 16 * 8 * 4 + 64
 
 
-def ncore_of(defs) -> int:
-    return 32 if "C32" in defs else 16
+def ncore_of(defs, heads: int = 16) -> int:
+    if "C32" in defs:
+        return 32
+    return 8 if heads == 8 else 16
 
 
 def core_smem(heads: int, ncore: int) -> int:
@@ -899,7 +921,7 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
     stages, flags = _split_defs(defs)
     if "C32" in flags and heads % 32 != 0:
         raise ValueError("C32 needs 32 local heads")
-    smem = max(stream_smem(stages, tokens), core_smem(heads, ncore_of(flags)))
+    smem = max(stream_smem(stages, tokens), core_smem(heads, ncore_of(flags, heads)))
     if smem > 227 * 1024:
         raise ValueError(f"smem {smem}")
     major, minor = torch.cuda.get_device_capability(device_index)
@@ -979,7 +1001,7 @@ class KdaPersistLayer:
             self.defs = self.defs + ("PROF",)
         _, flags = _split_defs(self.defs)
         self.sms = torch.cuda.get_device_properties(dev).multi_processor_count
-        self.ns = self.sms - ncore_of(flags)
+        self.ns = self.sms - ncore_of(flags, H)
         if self.ns * 3 < HID // 16:
             raise ValueError("too few stream CTAs for the o_proj tiles")
         nq = 3 * D + H + 256
