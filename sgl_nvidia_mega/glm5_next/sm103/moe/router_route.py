@@ -45,6 +45,13 @@ STOCK_SCHEDULE = (4, 8)  # (warps, cluster) the kernel reproduces
 CTAS = 16
 THREADS = 576
 MAX_ROWS = 16
+# largest M the fused path serves (default 16; 8 keeps B2-sized verifies on the stock path)
+ROUTER_FUSED_MAX_M_ENV = "SGLANG_NVIDIA_MEGA_MOE_ROUTER_FUSED_MAX_M"
+
+
+def router_fused_max_m() -> int:
+    raw = os.environ.get(ROUTER_FUSED_MAX_M_ENV, "").strip()
+    return MAX_ROWS if not raw else max(0, min(int(raw), MAX_ROWS))
 
 
 def router_fused_enabled() -> bool:
@@ -61,18 +68,21 @@ def _smem_bytes(mtiles: int) -> int:
     off_p = (size_x + 15) // 16 * 16
     size_p = 9 * 2 * mtiles * 32 * 4 * 4
     size_s = tokens * 144 * 4
-    return off_p + size_p + size_s + 8 * N * 4
+    return off_p + size_p + size_s + 8 * N * 4 + 2 * N * 4
 
 
 @cache
-def load_router_route(device_index: int, mtiles: int, prof: bool = False):
+def load_router_route(device_index: int, mtiles: int, prof: bool = False, fast_topk: bool = True):
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
         torch.zeros(1, device=device)
         major, minor = torch.cuda.get_device_capability(device)
-        options = ("-std=c++17", f"-DRR_MTILES={mtiles}", f"-DRR_PROF={int(prof)}")
+        options = ("-std=c++17", f"-DRR_MTILES={mtiles}", f"-DRR_PROF={int(prof)}", f"-DRR_FAST_TOPK={int(fast_topk)}")
         cubin = _compile_source(
-            SOURCE.read_text(), f"glm5_router_route_m{mtiles}{'_prof' if prof else ''}", f"sm_{major}{minor}a", options
+            SOURCE.read_text(),
+            f"glm5_router_route_m{mtiles}{'_prof' if prof else ''}{'' if fast_topk else '_slowtopk'}",
+            f"sm_{major}{minor}a",
+            options,
         )
         kernel = _load(cubin, SYMBOL, (THREADS, 1, 1), _smem_bytes(mtiles))
         cu = _driver()
@@ -114,12 +124,14 @@ def stock_min_m() -> Optional[int]:
 class FusedRouterRoute:
     """Router GEMM + top-8 for one GLM-5.3-Flash MoE gate (weight [288, 4096] BF16, FP32 bias)."""
 
-    def __init__(self, device: torch.device, min_rows: int, max_rows: int, prof: bool = False):
+    def __init__(self, device: torch.device, min_rows: int, max_rows: int, prof: bool = False, fast_topk: bool = True):
         self.device = device
         self.min_rows = int(min_rows)
         self.max_rows = int(max_rows)
         idx = device.index if device.index is not None else torch.cuda.current_device()
-        self.kernels = {mt: load_router_route(idx, mt, prof) for mt in (1, 2) if 8 * (mt - 1) < self.max_rows}
+        self.kernels = {
+            mt: load_router_route(idx, mt, prof, fast_topk) for mt in (1, 2) if 8 * (mt - 1) < self.max_rows
+        }
 
     @staticmethod
     def why_not(gate, bias: Optional[torch.Tensor]) -> str:

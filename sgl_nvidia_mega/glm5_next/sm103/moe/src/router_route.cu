@@ -37,6 +37,12 @@
 #ifndef RR_PROF
 #define RR_PROF 0
 #endif
+// RR_FAST_TOPK (default 1): the owner CTA folds the 8 rank partials, sigmoid and key on 9 warps (one 32-expert
+// stripe each), then warp 0 selects with each lane's 9 keys pre-sorted (stable: key desc, stripe asc), so a round
+// reads the lane's head instead of scanning 9; same winners in the same order as top8_rows_288.
+#ifndef RR_FAST_TOPK
+#define RR_FAST_TOPK 1
+#endif
 #if RR_PROF
 #define RR_STAMP(k)                                                          \
   do {                                                                       \
@@ -88,7 +94,8 @@ constexpr unsigned int kSizeP = kTilesPerCta * 2 * kMTiles * 32 * 4 * 4;  // p2,
 constexpr unsigned int kOffS = kOffP + kSizeP;
 constexpr unsigned int kSizeS = kTokens * kHalfN * 4;                     // S[r] per token, local tiles
 constexpr unsigned int kOffIn = kOffS + kSizeS;
-constexpr unsigned int kSmemBytes = kOffIn + kInboxBytes;
+constexpr unsigned int kOffK = kOffIn + kInboxBytes;  // keys, then scores, [288] each (RR_FAST_TOPK)
+constexpr unsigned int kSmemBytes = kOffK + 2 * kN * 4;
 
 struct Words {
   unsigned int w[8];
@@ -207,11 +214,15 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 #pragma unroll
     for (unsigned int hh = 0; hh < 2; ++hh) LoadWords(w_reg[c][hh], w_row + hh * 8 * kK + c * kChunkK);
   }
+#if RR_FAST_TOPK
+  const float bvs = warp_id < kPerLane ? __ldg(bias + 32 * warp_id + lane_id) : 0.f;
+#else
   float bv[kPerLane];
   if (warp_id == 0) {
 #pragma unroll
     for (unsigned int j = 0; j < kPerLane; ++j) bv[j] = __ldg(bias + 32 * j + lane_id);
   }
+#endif
 
   if (threadIdx.x == 0) {
     const unsigned int bar = ToShared(&s_bar);
@@ -319,6 +330,78 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
   }
 
   if (threadIdx.x == 0) RR_STAMP(5);
+#if RR_FAST_TOPK
+  if (!owner || warp_id >= kPerLane) return;
+  {
+    const unsigned int bar = ToShared(&s_bar);
+    asm volatile(
+        "{\n\t.reg .pred p;\n\t"
+        "WAIT_%=: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0;\n\t"
+        "@!p bra WAIT_%=;\n\t}\n" ::"r"(bar)
+        : "memory");
+  }
+  if (lane_id == 0 && warp_id == 0) RR_STAMP(6);
+  const unsigned int n = cta;
+  const unsigned int lane = lane_id;
+  unsigned int* const s_key = reinterpret_cast<unsigned int*>(smem + kOffK);
+  float* const s_sc = reinterpret_cast<float*>(smem + kOffK + kN * 4);
+  {
+    const unsigned int idx = 32 * warp_id + lane;
+    // tiny_mma cluster sum: s_inbox[0] + ... + s_inbox[7], in rank order
+    float lv = s_in[idx];
+#pragma unroll
+    for (unsigned int r = 1; r < kStockCluster; ++r) lv += s_in[r * kN + idx];
+    if (logits_out != nullptr) logits_out[n * kN + idx] = lv;
+    const float sg = RoutingSigmoid(lv);
+    s_sc[idx] = sg;
+    s_key[idx] = RoutingKey(sg, bvs);
+  }
+  asm volatile("bar.sync 1, %0;" ::"n"(kPerLane * 32) : "memory");
+  if (warp_id != 0) return;
+  float scores[kPerLane];
+  unsigned int keys[kPerLane];
+#pragma unroll
+  for (unsigned int j = 0; j < kPerLane; ++j) {
+    scores[j] = s_sc[32 * j + lane];
+    keys[j] = s_key[32 * j + lane];
+  }
+  // stable odd-even transposition sort of (key desc), carrying the stripe j: equal keys keep j ascending,
+  // so the head is top8_rows_288's per-lane pick (max untaken key, lowest j on ties)
+  unsigned int sk[kPerLane];
+  int sj[kPerLane];
+#pragma unroll
+  for (unsigned int j = 0; j < kPerLane; ++j) sk[j] = keys[j], sj[j] = static_cast<int>(j);
+#pragma unroll
+  for (unsigned int pass = 0; pass < kPerLane; ++pass) {
+#pragma unroll
+    for (unsigned int i = pass & 1u; i + 1 < kPerLane; i += 2) {
+      const bool sw = sk[i + 1] > sk[i];
+      const unsigned int ka = sk[i], kb = sk[i + 1];
+      const int ja = sj[i], jb = sj[i + 1];
+      sk[i] = sw ? kb : ka;
+      sk[i + 1] = sw ? ka : kb;
+      sj[i] = sw ? jb : ja;
+      sj[i + 1] = sw ? ja : jb;
+    }
+  }
+  unsigned int cnt = 0;
+  int chosen = 0;
+#pragma unroll
+  for (unsigned int rnd = 0; rnd < kTopK; ++rnd) {
+    const bool has = cnt < kPerLane;
+    const unsigned int best = has ? sk[0] : 0u;
+    const unsigned int top = __reduce_max_sync(0xFFFFFFFFu, best);
+    unsigned int candidate = 0xFFFFFFFFu;
+    if (has & (best == top)) candidate = 32u * static_cast<unsigned int>(sj[0]) + lane;
+    const int winner = static_cast<int>(__reduce_min_sync(0xFFFFFFFFu, candidate));
+    if (lane == static_cast<unsigned int>(winner & 31)) {
+#pragma unroll
+      for (unsigned int i = 0; i + 1 < kPerLane; ++i) sk[i] = sk[i + 1], sj[i] = sj[i + 1];
+      ++cnt;
+    }
+    if (lane == rnd) chosen = winner;
+  }
+#else
   if (!owner || warp_id != 0) return;
   {
     const unsigned int bar = ToShared(&s_bar);
@@ -369,6 +452,7 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     if (lane == static_cast<unsigned int>(winner & 31)) taken |= 1u << static_cast<unsigned int>(winner >> 5);
     if (lane == rnd) chosen = winner;
   }
+#endif
   const int source = chosen & 31;
   float mine = 0.f;
 #pragma unroll

@@ -436,7 +436,7 @@ class MegaMoeFlashRuntime:
         """H54: build the fused router+route kernels and check them bitwise against tiny_gemm_bf16 +
         MoeRouteTop8_Flash on a random [288, 4096] router (the kernel takes the layer's weight as an
         argument, so one check covers every layer); decline (stay on the stock path) on any failure."""
-        from .router_route import FusedRouterRoute, MAX_ROWS, check, stock_min_m
+        from .router_route import FusedRouterRoute, check, router_fused_max_m, stock_min_m
 
         why = ""
         fused = None
@@ -453,7 +453,7 @@ class MegaMoeFlashRuntime:
                 why = "SGLang's tiny_mma schedule for [288, 4096] is not (4 warps, cluster 8)"
             else:
                 lo = max(min_m, self.fused_route_max_m + 1)
-                hi = min(MAX_ROWS, self.max_m)
+                hi = min(router_fused_max_m(), self.max_m)
                 if lo > hi:
                     why = f"no M to serve ({lo}..{hi})"
                 else:
