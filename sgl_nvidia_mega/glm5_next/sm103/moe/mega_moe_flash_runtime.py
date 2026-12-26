@@ -21,6 +21,7 @@ from .constants import (
     MOE_FLASH_FUSED_ROUTE_MAX_M_ENV,
     MOE_FLASH_MAX_M,
     NUM_EXPERTS,
+    ROUTED_SCALE,
     SWIGLU_LIMIT,
     TOP_K,
 )
@@ -110,6 +111,8 @@ MOE_FP_ENV = "SGLANG_NVIDIA_MEGA_MOE_FAST_PACK"
 MOE_DEPTH_ENV = "SGLANG_NVIDIA_MEGA_MOE_RING_DEPTH"
 MOE_FP_MAX_M = 8  # engine_flash.FP_MAX_ROWS
 MOE_XPRE_ENV = "SGLANG_NVIDIA_MEGA_MOE_QUANT_BEFORE_WAIT"
+# H54 measurement only (eager servers): compare every fused router+route call with the stock path
+_H54_CHECK = os.environ.get("SGLANG_NVIDIA_MEGA_H54_CHECK", "").strip() == "1"
 
 
 def _env_choice(name: str, allowed: Tuple[int, ...]) -> int:
@@ -238,6 +241,13 @@ class MegaMoeFlashRuntime:
         self.ids_buf = torch.empty((32, TOP_K), dtype=torch.int32, device=device)
         self.wts_buf = torch.empty((32, TOP_K), dtype=torch.float32, device=device)
 
+        # H54 (default off): router GEMM + top-8 route in one launch (router_route.py), built and
+        # bitwise-checked in precompile_for_inter; None when off or declined.
+        from .router_route import router_fused_enabled, router_fused_fork_after
+
+        self.router_fused_requested = router_fused_enabled()
+        self.router_fused_fork_after = router_fused_fork_after()
+        self.router_fused = None
         self._engine_cache: Dict[Tuple, object] = {}
         self._route_cache: Dict[Tuple[bool, bool], object] = {}
         self._fin_cache: Dict[bool, object] = {}
@@ -383,6 +393,8 @@ class MegaMoeFlashRuntime:
         bias_bf16_modes: Tuple[bool, ...] = (False, True),
     ) -> None:
         q_accs = (1, 2) if inter in (256, 512) else (2,)
+        if self.router_fused_requested and self.router_fused is None:
+            self._build_router_fused()
         # Finalizers (with and without shared add)
         self._get_fin(False)
         self._get_fin(True)
@@ -420,6 +432,119 @@ class MegaMoeFlashRuntime:
                     if self.fuse_quant:
                         self._get_engine(inter, qa, swiglu_limit, True, lb, bb, True)
 
+    def _build_router_fused(self) -> None:
+        """H54: build the fused router+route kernels and check them bitwise against tiny_gemm_bf16 +
+        MoeRouteTop8_Flash on a random [288, 4096] router (the kernel takes the layer's weight as an
+        argument, so one check covers every layer); decline (stay on the stock path) on any failure."""
+        from .router_route import FusedRouterRoute, MAX_ROWS, check, stock_min_m
+
+        why = ""
+        fused = None
+        try:
+            from sglang.srt.runtime_context import get_exec
+
+            if get_exec().deterministic.enable_deterministic_inference:
+                why = "deterministic inference"
+        except Exception:  # noqa: BLE001
+            pass
+        if not why:
+            min_m = stock_min_m()
+            if min_m is None:
+                why = "SGLang's tiny_mma schedule for [288, 4096] is not (4 warps, cluster 8)"
+            else:
+                lo = max(min_m, self.fused_route_max_m + 1)
+                hi = min(MAX_ROWS, self.max_m)
+                if lo > hi:
+                    why = f"no M to serve ({lo}..{hi})"
+                else:
+                    try:
+                        self._get_route(False, False)
+                        fused = FusedRouterRoute(self.device, lo, hi)
+                        g = torch.Generator(device=self.device).manual_seed(5454)
+                        w = (torch.randn(288, HIDDEN, device=self.device, generator=g) * 0.02).bfloat16()
+                        b = torch.randn(288, device=self.device, generator=g) * 0.01
+                        why = check(fused, self, w, b, ROUTED_SCALE)
+                    except Exception as exc:  # noqa: BLE001
+                        why = f"build failed: {exc!r}"
+        if why:
+            logger.warning("H54 fused router+route declined: %s", why)
+            self.router_fused_requested = False
+            self.router_fused = None
+            return
+        self.router_fused = fused
+        logger.info(
+            "H54 fused router+route active for M %d..%d (bitwise check vs tiny_gemm_bf16 + MoeRouteTop8_Flash PASS)",
+            fused.min_rows,
+            fused.max_rows,
+        )
+
+    def router_fused_serves(self, gate, hidden_states: torch.Tensor, routing_bias) -> bool:
+        f = self.router_fused
+        if f is None or gate is None:
+            return False
+        if int(hidden_states.shape[0]) > self.max_m:
+            return False
+        w = getattr(gate, "weight", None)
+        return (
+            w is not None
+            and w.dtype == torch.bfloat16
+            and tuple(w.shape) == (288, HIDDEN)
+            and w.is_contiguous()
+            and routing_bias is not None
+            and routing_bias.dtype == torch.float32
+            and routing_bias.is_contiguous()
+            and f.serves(gate, hidden_states)
+        )
+
+    def launch_router_fused(self, gate, hidden_states, routing_bias, routed_scaling_factor) -> None:
+        """H54: ids/weights of every row into ids_buf/wts_buf (the pre-routed engine's inputs)."""
+        self.router_fused(
+            hidden_states,
+            gate.weight,
+            routing_bias,
+            float(routed_scaling_factor),
+            self.ids_buf,
+            self.wts_buf,
+            None,
+            torch.cuda.current_stream(hidden_states.device).cuda_stream,
+        )
+        if _H54_CHECK and not torch.cuda.is_current_stream_capturing():
+            self._h54_check(gate, hidden_states, routing_bias, routed_scaling_factor)
+
+    def _h54_check(self, gate, x, bias, scale) -> None:
+        """Measurement only (SGLANG_NVIDIA_MEGA_H54_CHECK=1, eager servers): the stock path on the same
+        call, compared bitwise; SGLANG_NVIDIA_MEGA_H54_DUMP=DIR saves the first calls' inputs (rank 0)."""
+        from .router_route import stock_route
+
+        m = int(x.shape[0])
+        ids = torch.empty((m, TOP_K), dtype=torch.int32, device=x.device)
+        wts = torch.empty((m, TOP_K), dtype=torch.float32, device=x.device)
+        stock_route(self, x, gate.weight, bias, float(scale), ids, wts)
+        same = torch.equal(ids, self.ids_buf[:m]) and torch.equal(
+            wts.view(torch.int32), self.wts_buf[:m].view(torch.int32)
+        )
+        st = self._h54_stats = getattr(self, "_h54_stats", {"calls": 0, "bad": 0, "by_m": {}})
+        st["calls"] += 1
+        st["bad"] += int(not same)
+        st["by_m"][m] = st["by_m"].get(m, 0) + 1
+        if not same and st["bad"] <= 5:
+            logger.warning("H54_CHECK mismatch m=%d stock=%s fused=%s", m, ids.tolist(), self.ids_buf[:m].tolist())
+        if st["calls"] % 2000 == 0:
+            logger.warning("H54_CHECK calls=%d bad=%d by_m=%s", st["calls"], st["bad"], st["by_m"])
+        dump = os.environ.get("SGLANG_NVIDIA_MEGA_H54_DUMP", "")
+        rank0 = (x.device.index or 0) == 0
+        if dump and rank0 and st["calls"] <= int(os.environ.get("SGLANG_NVIDIA_MEGA_H54_DUMP_N", "4000")):
+            buf = self.__dict__.setdefault("_h54_dump", [])
+            buf.append({"x": x.detach().cpu(), "w_id": id(gate), "ids": ids.cpu(), "wts": wts.cpu()})
+            if id(gate) not in self.__dict__.setdefault("_h54_gates", {}):
+                self._h54_gates[id(gate)] = (gate.weight.detach().cpu(), bias.detach().cpu())
+            if len(buf) >= 500:
+                os.makedirs(dump, exist_ok=True)
+                torch.save(buf, os.path.join(dump, f"cap_{st['calls']:07d}.pt"))
+                torch.save(self._h54_gates, os.path.join(dump, "gates.pt.tmp"))
+                os.replace(os.path.join(dump, "gates.pt.tmp"), os.path.join(dump, "gates.pt"))
+                buf.clear()
+
     def launch_moe_to_fp32(
         self,
         *,
@@ -430,6 +555,7 @@ class MegaMoeFlashRuntime:
         routed_scaling_factor: float,
         topk_ids: Optional[torch.Tensor] = None,
         topk_weights: Optional[torch.Tensor] = None,
+        fused_gate=None,
     ) -> torch.Tensor:
         import cuda.bindings.driver as cuda
         from cutlass import Float32, Int32, Int64
@@ -488,6 +614,20 @@ class MegaMoeFlashRuntime:
             )
             id_ptr = Int64(ids_arg.data_ptr())
             wt_ptr = Int64(wts_arg.data_ptr())
+        elif fused_gate is not None:
+            # H54: router GEMM + top-8 in one launch (bitwise = tiny_gemm_bf16 + MoeRouteTop8_Flash);
+            # it releases its dependents after its own wait, so the XPRE engine may read x early.
+            # fused_gate=True: launch_router_fused already ran on this stream (before the shared fork).
+            if fused_gate is not True:
+                self.launch_router_fused(
+                    fused_gate, hidden_states, routing_bias, routed_scaling_factor
+                )
+            xp = self.xpre and fq and fp
+            eng = self._get_engine(
+                inter, qa, swiglu_limit, False, False, False, fq, fast_pack=fp, xpre=xp
+            )
+            id_ptr = Int64(self.ids_buf.data_ptr())
+            wt_ptr = Int64(self.wts_buf.data_ptr())
         else:
             assert router_logits is not None and routing_bias is not None
             logits_c = router_logits.contiguous()
