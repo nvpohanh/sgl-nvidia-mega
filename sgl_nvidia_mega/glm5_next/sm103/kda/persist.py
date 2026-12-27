@@ -57,6 +57,9 @@ typedef unsigned short u16;
 #ifndef NH
 #define NH 16
 #endif
+#if defined(EXITF2) && !defined(EXITF)
+#define EXITF
+#endif
 #ifndef TT
 #define TT 6
 #endif
@@ -325,9 +328,17 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
   // this grid completed (an AR+mHC boundary with its own griddepcontrol.wait sits between), so no fence is needed.
   __shared__ int s_gen;
   if (tid == 0) {
-    const int g0 = *(volatile int*)ctl;
     unsigned t;
+#ifdef EXITF2
+    // H129 EXITF2: an acquire load orders the ticket RMW after the generation read without the acq_rel RMW's fence
+    // (EXITF's acq_rel cost every CTA ~0.3-0.7 us at entry, on the late CTAs' critical path)
+    int g0;
+    asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(g0) : "l"(ctl) : "memory");
+    t = atomicInc((unsigned*)(ctl + 2), gridDim.x - 1);
+#else
+    const int g0 = *(volatile int*)ctl;
     asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], %2;" : "=r"(t) : "l"(ctl + 2), "r"(gridDim.x - 1) : "memory");
+#endif
     s_gen = g0; s_ticket = (int)t;
     if ((int)t == (int)gridDim.x - 1) asm volatile("st.relaxed.gpu.global.s32 [%0], %1;" :: "l"(ctl), "r"(g0 + 1) : "memory");
   }
