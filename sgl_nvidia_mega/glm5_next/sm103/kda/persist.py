@@ -313,7 +313,27 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
   // threads) holds part of the SMs, the CTAs that become resident first take the core roles (their weight preload
   // runs under the boundary), and the rest stream. ctl[2] counts modulo gridDim.x, so it needs no reset.
   __shared__ int s_ticket;
+#ifdef EXITF
+#ifdef DYNT
+#error "EXITF drops the exit-time reset of the DYNT claim counter ctl[3]"
+#endif
+  // H129 EXITF: thread 0 reads the generation, then takes its ticket with an acq_rel RMW (the read is ordered before
+  // it). The CTA that takes the last ticket (gridDim.x - 1) therefore knows that every CTA of this launch has read the
+  // generation, and bumps it right away; nothing else in the launch reads ctl[0] again. This replaces the exit-time
+  // fence + exit counter + reset + release chain on the last CTA (~1-2 us of serialized L2 round trips at the grid
+  // tail, before the dependent kernel's griddepcontrol.wait can release). The next launch of this layer comes after
+  // this grid completed (an AR+mHC boundary with its own griddepcontrol.wait sits between), so no fence is needed.
+  __shared__ int s_gen;
+  if (tid == 0) {
+    const int g0 = *(volatile int*)ctl;
+    unsigned t;
+    asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], %2;" : "=r"(t) : "l"(ctl + 2), "r"(gridDim.x - 1) : "memory");
+    s_gen = g0; s_ticket = (int)t;
+    if ((int)t == (int)gridDim.x - 1) asm volatile("st.relaxed.gpu.global.s32 [%0], %1;" :: "l"(ctl), "r"(g0 + 1) : "memory");
+  }
+#else
   if (tid == 0) s_ticket = (int)atomicInc((unsigned*)(ctl + 2), gridDim.x - 1);
+#endif
   __syncthreads();
   const int ncore_ctas = (int)gridDim.x - NS;
   const int bid = s_ticket < ncore_ctas ? NS + s_ticket : s_ticket - ncore_ctas;
@@ -322,7 +342,11 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #endif
   float* P = a.P;
   u64* ts = a.ts;
+#if defined(EXITF) && !defined(PAIR) && !defined(NOTICKET)
+  const int gen = s_gen;
+#else
   const int gen = *(volatile int*)ctl;
+#endif
   const int g = lane >> 2, q = lane & 3;
   (void)ts;
   TS(0);
@@ -1214,8 +1238,19 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       float U2[TT][2], O2[TT][2];
 #pragma unroll
       for (int t = 0; t < TT; ++t) { U2[t][0] = U2[t][1] = O2[t][0] = O2[t][1] = 0.f; }
+      // H129 timing probes only (wrong numerics): H129UO4 = a quarter of the U/O work (the per-CTA share of a 4-CTA
+      // V-column split), H129UOZ = no U/O work (its upper bound)
+#if defined(H129UOZ)
+#define H129_UOI 0
+#elif defined(H129UO4)
+#define H129_UOI 4
+#elif defined(H129UO2)
+#define H129_UOI 8
+#else
+#define H129_UOI 16
+#endif
 #pragma unroll
-      for (int i = 0; i < 16; ++i) {
+      for (int i = 0; i < H129_UOI; ++i) {
         const int e4 = 2 * i + half;
 #pragma unroll
         for (int t = 0; t < TT; ++t) {
@@ -1347,11 +1382,13 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
   }
 #endif
   // completion: the last CTA resets the done counter and bumps the generation for the next launch
+#if !(defined(EXITF) && !defined(PAIR) && !defined(NOTICKET))
   if (tid == 0) {
     __threadfence();
     const int prev = atomicAdd(ctl + 1, 1);
     if (prev == (int)gridDim.x - 1) { atomicExch(ctl + 1, 0); atomicExch(ctl + 3, 0); __threadfence(); st_release(ctl, gen + 1); }
   }
+#endif
 }
 """
 
