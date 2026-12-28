@@ -9,6 +9,8 @@
   verify gets a device-length provider, so it keeps the fused chain acceptance.
 * With the post-verify graphs off, the forced lengths still come from SGLang's dedicated,
   server-seeded generator.
+* The capture copy of the batch carries the static mamba track indices through
+  ``state_track_metadata``: ``ScheduleBatch.mamba_track_indices`` is a read-only view.
 """
 
 from __future__ import annotations
@@ -17,8 +19,11 @@ from types import SimpleNamespace
 
 import pytest
 import sglang.srt.speculative.spec_utils as spec_utils
+import torch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata
 
-from sgl_nvidia_mega.spec_step import hooks, switches
+from sgl_nvidia_mega.spec_step import hooks, runner, switches
 from sgl_nvidia_mega.spec_step.runner import MAMBA_TRACK_PREPARED_ATTR
 
 
@@ -141,3 +146,42 @@ def test_switch_int_value(monkeypatch):
     monkeypatch.setenv(name, "often")
     with pytest.raises(ValueError, match=name):
         switches.int_value(name)
+
+
+class _TrackedBatch(SimpleNamespace):
+    # ScheduleBatch's read-only view (asserted below).
+    mamba_track_indices = property(lambda self: self.state_track_metadata.indices)
+
+
+def test_capture_copy_carries_track_indices_through_the_record():
+    view = ScheduleBatch.mamba_track_indices
+    assert isinstance(view, property) and view.fset is None
+
+    indices, mask = torch.tensor([3, 5]), torch.tensor([True, False])
+    record = StateTrackMetadata(indices=indices, mask=mask)
+    seq_lens = torch.tensor([17, 9])
+    batch = _TrackedBatch(
+        state_track_metadata=record,
+        seq_lens=seq_lens,
+        input_ids=torch.tensor([1]),
+        out_cache_loc=torch.tensor([2]),
+        spec_info=SimpleNamespace(),
+        sampling_info=SimpleNamespace(),
+    )
+    step_tensors = [
+        ("batch", "seq_lens", seq_lens),
+        ("batch", "mamba_track_indices", indices),
+    ]
+
+    capture, names, static_copies = runner.EagleStepCudaGraphRunner._capture_batch(
+        None, batch, step_tensors
+    )
+
+    assert names == [("batch", "seq_lens"), ("batch", "mamba_track_indices")]
+    assert capture.seq_lens is static_copies[0]
+    assert capture.mamba_track_indices is static_copies[1]
+    assert torch.equal(static_copies[1], indices) and static_copies[1] is not indices
+    assert capture.state_track_metadata.mask is mask  # the other fields are kept
+    # The live batch and its record are untouched.
+    assert batch.state_track_metadata is record and record.indices is indices
+    assert capture.input_ids is None and capture.out_cache_loc is None

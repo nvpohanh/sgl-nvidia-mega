@@ -43,6 +43,7 @@ import time
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+import msgspec
 import torch
 from sglang.srt.constrained.base_grammar_backend import (
     GrammarMask,
@@ -111,7 +112,12 @@ SGLANG_READS = {
         "watermark",
         "sampling_mask_batch_indices",
     ),
-    "srt/managers/schedule_batch.py": ("ScheduleBatch",),
+    "srt/managers/schedule_batch.py": (
+        "ScheduleBatch",
+        "mamba_track_indices",
+        "state_track_metadata",
+    ),
+    "srt/mem_cache/kv/track_slots.py": ("StateTrackMetadata", "indices"),
     "srt/managers/utils.py": ("GenerationBatchResult",),
     "srt/server_args.py": ("ServerArgs",),
     "srt/speculative/eagle_worker_v2.py": ("EAGLEWorkerV2",),
@@ -185,6 +191,13 @@ _BATCH_STEP_INPUTS = (
     # before each replay (``_prepare_mamba_track``) and copied in like any other input.
     "mamba_track_indices",
 )
+# Batch step inputs that ScheduleBatch exposes as read-only views of a frozen record
+# (name -> (record field, record attribute)): ``mamba_track_indices`` reads
+# ``state_track_metadata.indices`` (a StateTrackMetadata). The capture copy of the
+# batch gets a new record that holds the static tensor.
+_BATCH_STEP_INPUT_RECORDS = {
+    "mamba_track_indices": ("state_track_metadata", "indices"),
+}
 # Set on a batch whose mamba track indices ``_prepare_mamba_track`` already built; the
 # ``prepare_mamba_track_for_verify`` hook (spec_step/hooks.py) then leaves them alone.
 MAMBA_TRACK_PREPARED_ATTR = "_mega_step_graph_mamba_track_prepared"
@@ -347,7 +360,11 @@ def step_cuda_graph_unsupported_reason(server_args: ServerArgs) -> Optional[str]
             return f"{name} is not supported"
     for env in _UNSUPPORTED_ENVS:
         if env.get():
-            return f"{env.name} is not supported"
+            # Several of these follow a preset by default (on main,
+            # SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1 turns on the EAGLE
+            # post-verify graphs): say how to turn the switch off.
+            default = "" if env.is_set() else ", on by default"
+            return f"{env.name} is not supported{default}: set {env.name}=0"
     return None
 
 
@@ -470,6 +487,18 @@ def _step_tensors(batch: ScheduleBatch) -> List[Tuple[str, str, torch.Tensor]]:
             if name not in outputs and _is_device_tensor(value):
                 tensors.append((holder, name, value))
     return tensors
+
+
+def _set_step_input(holder: str, obj: Any, name: str, value: torch.Tensor) -> None:
+    """Point the per-step input ``name`` of ``obj`` at ``value`` (a static copy)."""
+    record = _BATCH_STEP_INPUT_RECORDS.get(name) if holder == "batch" else None
+    if record is None:
+        setattr(obj, name, value)
+        return
+    field, attr = record
+    # The record is frozen and the batch copy shares it with the live batch: replace
+    # it on the copy only.
+    setattr(obj, field, msgspec.structs.replace(getattr(obj, field), **{attr: value}))
 
 
 def _holders(batch: ScheduleBatch) -> Dict[str, Any]:
@@ -1105,7 +1134,7 @@ class EagleStepCudaGraphRunner:
         names, static_copies = [], []
         for holder, name, tensor in step_tensors:
             static = tensor.clone()
-            setattr(holders[holder], name, static)
+            _set_step_input(holder, holders[holder], name, static)
             names.append((holder, name))
             static_copies.append(static)
         return capture_batch, names, static_copies
