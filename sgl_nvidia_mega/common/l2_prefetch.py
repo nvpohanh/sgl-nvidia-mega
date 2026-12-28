@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """L2 prefetch of static weights, issued on a side stream during latency-bound phases.
 
 At batch 1 the decode step alternates bandwidth-bound GEMV/MoE phases with latency-bound
@@ -19,7 +20,7 @@ weights during such a phase, so the next op streams fewer bytes from HBM.
   the op that precedes the latency phase has finished (else it would compete with that op's
   stream and be evicted by it), and it never delays the main stream.
 
-Self-contained: needs only torch and cuda-python (NVRTC + driver), both in the image.
+Self-contained: needs only torch and cuda-python (NVRTC + driver).
 """
 
 from __future__ import annotations
@@ -204,8 +205,8 @@ def prefetch(ranges: Sequence[Range], stream: Optional[torch.cuda.Stream] = None
 
 
 # ---------------------------------------------------------------------------------------------
-# Fast many-CTA issuer (R2). The legacy kernel above issues from <= 16 CTAs and measured only
-# ~250 GB/s (kbench2 l2pf), far too slow to warm a 50 MB weight inside a ~10 us AR+mHC window.
+# Fast many-CTA issuer. The legacy kernel above issues from <= 16 CTAs and measured only
+# ~250 GB/s on GB300, far too slow to warm a 50 MB weight inside a ~10 us AR+mHC window.
 # ``l2_stream_ranges`` spreads the ranges over every SM:
 #   mode 0 "ld"      ld.global.nc.L1::no_allocate v4 loads, L2 evict_normal (data really moves;
 #                    8 x 16 B in flight per lane, 512 B per warp step); results are folded into a

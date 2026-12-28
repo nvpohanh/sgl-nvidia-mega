@@ -237,18 +237,17 @@ def _log_handback_once(slot: str, reason: str) -> None:
 # dense NVFP4 MLP) at the Attn(L)->FFN(L) boundary, and the KDA o_proj during the KDA cluster
 # core. The side stream joins back at the end of every decoder layer. Prefetch moves no data
 # into registers and writes nothing, so every output is bit-identical with it on or off.
-#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_MB      bytes per prefetch point (default 48)
+# The defaults are the configuration measured best at batch 1 on GB300 (TP4 and TP8): the attn point
+# only, 26 MB per point, strided ranges, the many-CTA issuer in pl2 mode on every SM.
+#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_MB      MB per prefetch point (default 26)
 #   SGLANG_NVIDIA_MEGA_L2_PREFETCH_MODE    strided (default) | head
-#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_POINTS  comma list of attn,ffn,oproj (default all)
+#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_POINTS  comma list of attn,ffn,oproj (default attn)
 #   SGLANG_NVIDIA_MEGA_L2_PREFETCH_MAX_M   only forwards with <= this many rows (default 16)
 #   SGLANG_NVIDIA_MEGA_L2_PREFETCH_BULK    1 = cp.async.bulk.prefetch.L2 (default), 0 = per line
-#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER  legacy (default: the 16-CTA kernel above, ~250 GB/s) |
-#                                          ld | ldlast | pl2 | pl2last | bulk: the many-CTA issuer
-#                                          l2_prefetch.l2_stream_ranges (R2, kbench7)
+#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER  pl2 (default) | ld | ldlast | pl2last | bulk: the many-CTA
+#                                          issuer l2_prefetch.l2_stream_ranges; legacy: the 16-CTA
+#                                          kernel (~250 GB/s)
 #   SGLANG_NVIDIA_MEGA_L2_PREFETCH_CTAS    CTAs of the many-CTA issuer (default 0 = one per SM)
-#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_ATTN_OPROJ  1 = the KDA attn point also prefetches the KDA o_proj
-#                                          after qkvbfg (for when the oproj point cannot fire, e.g.
-#                                          SGLANG_NVIDIA_MEGA_KDA_EARLY_HANDBACK=1)
 L2_PREFETCH_ENV = "SGLANG_NVIDIA_MEGA_L2_PREFETCH"
 _PF_STATE: dict[str, Any] = {}
 _PF_PLANS: dict[tuple[int, str], list] = {}
@@ -265,22 +264,18 @@ def _pf_config() -> Optional[dict[str, Any]]:
         return None
     from sgl_nvidia_mega.common import l2_prefetch
 
-    points = os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_POINTS", "attn,ffn,oproj")
+    points = os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_POINTS", "attn")
     cfg = {
-        "budget": l2_prefetch.env_mb("SGLANG_NVIDIA_MEGA_L2_PREFETCH_MB", 48),
+        "budget": l2_prefetch.env_mb("SGLANG_NVIDIA_MEGA_L2_PREFETCH_MB", 26),
         "mode": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_MODE", "strided").strip(),
         "points": frozenset(p.strip() for p in points.split(",") if p.strip()),
         "max_m": int(os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_MAX_M", "16")),
         "bulk": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_BULK", "1").strip() != "0",
-        "issuer": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER", "legacy").strip() or "legacy",
+        "issuer": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER", "pl2").strip() or "pl2",
         "ctas": int(os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_CTAS", "0") or 0),
-        "attn_oproj": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_ATTN_OPROJ", "0").strip()
-        not in ("", "0"),
     }
     if cfg["issuer"] != "legacy" and cfg["issuer"] not in l2_prefetch.FAST_MODES:
-        logger.warning("NVIDIA megakernel: unknown SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER=%s, using legacy",
-                       cfg["issuer"])
-        cfg["issuer"] = "legacy"
+        raise ValueError(f"unknown SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER={cfg['issuer']!r}")
     _PF_STATE["cfg"] = cfg
     if _is_rank0():
         logger.info("NVIDIA megakernel: GLM-5.3-Flash L2 weight prefetch on: %s", cfg)
@@ -328,9 +323,6 @@ def _pf_layer_weights(layer: Any, point: str) -> list:
                 tensors = _pf_params(getattr(attn, "qkv_proj", None)) + _pf_params(
                     getattr(attn, "fused_bfg_a_proj", None)
                 )
-            cfg = _pf_config() or {}
-            if cfg.get("attn_oproj"):
-                tensors += _pf_params(getattr(attn, "o_proj", None))
             return tensors
         tensors = []
         for name in ("fused_qkv_a_proj_with_mqa", "q_a_proj", "kv_a_proj_with_mqa", "q_b_proj"):
