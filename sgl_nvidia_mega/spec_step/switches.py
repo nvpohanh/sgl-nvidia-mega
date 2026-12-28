@@ -41,7 +41,7 @@ FUSED_RELAY = "SGLANG_SPEC_FUSED_RELAY"
 # The per-replay simulated acceptance length is written by one launch carrying the
 # value as a kernel argument, instead of a pinned-ring host-to-device copy. Same
 # name as the SGLang switch (srt/environ.py).
-HOST_INTS_AS_KERNEL_ARGS = "SGLANG_SPEC_HOST_INTS_AS_KERNEL_ARGS"
+HOST_INTS_AS_KERNEL_ARGS = "SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS"
 
 ALL = (
     STEP_GRAPH,
