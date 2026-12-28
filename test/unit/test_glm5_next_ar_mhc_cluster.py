@@ -150,7 +150,8 @@ def test_defer_off_arms_nothing():
     assert ext.launches[-1][1] == 0 and not rt.is_raw_comb(comb)
 
 
-@pytest.mark.parametrize("tp8_cluster", [False, True])
+# TP8 has no cluster path in this change (the TP8 cluster boundary follows it): TP8 stays stock.
+@pytest.mark.parametrize("tp8_cluster", [False])
 def test_tp8_routes_by_cluster_path(tp8_cluster):
     ext = _Ext(cluster_max_m=8)
     rt = _runtime(ext, tp_size=8, tp8_cluster=tp8_cluster)
