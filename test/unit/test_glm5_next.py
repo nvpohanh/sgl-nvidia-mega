@@ -441,6 +441,35 @@ def test_kda_cluster_schedule_supports_glm5_next_heads(num_heads, requests, expe
     assert cluster_size == expected_c
 
 
+def test_gemm_plan_tp4_tp2_shapes_are_opt_in(monkeypatch):
+    import importlib
+
+    monkeypatch.delenv(gemm_plan.TP4_SHAPES_ENV, raising=False)
+    monkeypatch.delenv(gemm_plan.TP2_SHAPES_ENV, raising=False)
+    base = importlib.reload(gemm_plan)
+    try:
+        assert (6416, 4096) not in base.TGV_SHAPE_INDEX
+        assert (8192, 1536) not in base.TGV_SHAPE_INDEX
+        monkeypatch.setenv(base.TP4_SHAPES_ENV, "1")
+        tp4 = importlib.reload(gemm_plan)
+        assert {e.shape for e in tp4.TP4_SHAPES} <= set(tp4.TGV_SHAPE_INDEX)
+        assert (8192, 1536) not in tp4.TGV_SHAPE_INDEX
+        monkeypatch.setenv(base.TP2_SHAPES_ENV, "1")
+        both = importlib.reload(gemm_plan)
+        assert (8192, 1536) in both.TGV_SHAPE_INDEX
+    finally:
+        monkeypatch.delenv(gemm_plan.TP4_SHAPES_ENV, raising=False)
+        monkeypatch.delenv(gemm_plan.TP2_SHAPES_ENV, raising=False)
+        importlib.reload(gemm_plan)
+
+
+def test_lm_head_on_flashinfer_is_opt_in(monkeypatch):
+    monkeypatch.delenv(runtime_hooks.LM_HEAD_FI_ENV, raising=False)
+    assert not runtime_hooks._lm_head_fi_enabled()
+    monkeypatch.setenv(runtime_hooks.LM_HEAD_FI_ENV, "1")
+    assert runtime_hooks._lm_head_fi_enabled()
+
+
 def test_moe_and_mhc_constants_match_glm5_next():
     assert moe_constants.NUM_EXPERTS == 288
     assert moe_constants.HIDDEN == 4096

@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import logging
+import os
 from typing import Any, Optional
 
 import torch
@@ -44,7 +45,13 @@ SGLANG_READS = {
         "_pick_tactic",
         "use_cutedsl_bf16_gemm",
     ),
-    "srt/layers/quantization/unquant.py": ("_bf16_low_m_autotune",),
+    "srt/layers/quantization/unquant.py": (
+        "_CUTE_DSL_BF16_CTA_K",
+        "_flashinfer_autotuner",
+        "_mm_bf16",
+        "get_is_capture_mode",
+        "is_in_prefill_graph_scope",
+    ),
     "kernels/ops/layernorm/fused_eh_norm.py": ("fused_eh_norm",),
     "srt/arg_groups/fields/exec_.py": (
         "enable_linear_replayssm_spec",
@@ -973,47 +980,6 @@ def _around_use_cutedsl_bf16_gemm(original, m: int, n: int, k: int) -> bool:
     return original(m, n, k)
 
 
-# Under CUDA-graph capture SGLang serves bias-free BF16 linears with M <= 16 through FlashInfer's
-# autotuned ``mm_bf16`` (``unquant._bf16_low_m_autotune``) *before* its TGV/cuBLAS dispatch, so
-# the plan above never sees those calls. With this env set, shapes the plan decides for (TGV or
-# forced cuBLAS at that M) skip the autotuned path and take the plan's kernel instead.
-GEMM_PLAN_OVER_AUTOTUNE_ENV = "SGLANG_NVIDIA_MEGA_GEMM_PLAN_OVER_AUTOTUNE"
-
-
-def _gemm_plan_over_autotune() -> bool:
-    import os
-
-    return os.environ.get(GEMM_PLAN_OVER_AUTOTUNE_ENV, "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
-
-
-def _around_bf16_low_m_autotune(
-    original,
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    bias: Optional[torch.Tensor],
-    out: Optional[torch.Tensor] = None,
-) -> Optional[torch.Tensor]:
-    if (
-        "gemm_tgv" in _ACTIVE_SLOTS
-        and _GEMM_PLAN is not None
-        and x.dim() >= 1
-        and weight.dim() == 2
-    ):
-        m = x.numel() // max(1, int(x.shape[-1]))
-        n, k = int(weight.shape[0]), int(weight.shape[1])
-        fi_pref = getattr(_GEMM_PLAN, "fi_low_m_preferred", None)
-        # Measured (kbench2): FlashInfer beats every TGV tactic on these shapes at M <= 16.
-        if fi_pref is not None and fi_pref(n, k):
-            return original(x, weight, bias, out)
-        if _GEMM_PLAN.tgv_decision(m, n, k) is not None:
-            return None
-    return original(x, weight, bias, out)
-
-
 def _around_pick_tactic(original, m: int, n: int, k: int) -> int:
     if "gemm_tgv" in _ACTIVE_SLOTS and _GEMM_PLAN is not None:
         tactic = _GEMM_PLAN.tgv_tactic(m, n, k)
@@ -1024,7 +990,7 @@ def _around_pick_tactic(original, m: int, n: int, k: int) -> int:
 
 # Route the BF16 lm_head GEMV the TGV plan serves (TP4 38720x4096, TP2 77440x4096 vocab shards)
 # through FlashInfer's autotuned cute-dsl ``mm_bf16`` under CUDA-graph capture, the kernel SGLang
-# already uses for every other bias-free M <= 16 BF16 linear. kbench2 (GB300, cold L2, graph):
+# already uses for every other bias-free M <= 16 BF16 linear. GB300, cold L2, in a CUDA graph:
 # TP4 M=1 44.25 us vs TGV tactic 1 47.17 us, M=6 44.46 vs 48.78; TP2 M=1 85.75 vs TGV 12 90.88,
 # M=6 88.11 vs 91.71. Precision is unchanged: both kernels accumulate in FP32 and write BF16
 # logits (the FP32-logits configs cast the same BF16 tensor afterwards, exactly as the TGV path
@@ -1048,11 +1014,9 @@ def _lm_head_fi_bf16(
     Mirrors ``sglang...unquant._bf16_low_m_autotune``: served only under graph capture (or a
     prefill-graph scope); while FlashInfer is tuning, the call is profiled and None is returned
     so the caller's kernel still produces the dummy-run output."""
-    try:
-        from sglang.srt.layers.quantization import unquant as _uq
-    except Exception:  # noqa: BLE001
-        return None
-    mm_bf16 = getattr(_uq, "_mm_bf16", None)
+    from sglang.srt.layers.quantization import unquant as _uq
+
+    mm_bf16 = _uq._mm_bf16
     if mm_bf16 is None:
         return None
     if (
@@ -1068,7 +1032,7 @@ def _lm_head_fi_bf16(
         return None
     m, k = int(hidden_states.shape[0]), int(hidden_states.shape[1])
     n = int(weight.shape[0])
-    if m <= 0 or m > _LM_HEAD_FI_MAX_M or k % getattr(_uq, "_CUTE_DSL_BF16_CTA_K", 128) != 0:
+    if m <= 0 or m > _LM_HEAD_FI_MAX_M or k % _uq._CUTE_DSL_BF16_CTA_K != 0:
         return None
     taken = bool(
         torch.compiler.is_compiling()
@@ -1076,9 +1040,9 @@ def _lm_head_fi_bf16(
         or _uq.is_in_prefill_graph_scope()
         or torch.cuda.is_current_stream_capturing()
     )
-    tuner = getattr(_uq, "_flashinfer_autotuner", None)
+    tuner = _uq._flashinfer_autotuner
     if not taken:
-        if tuner is not None and getattr(tuner, "is_tuning_mode", False):
+        if tuner is not None and tuner.is_tuning_mode:
             mm_bf16(hidden_states, weight.T, None, pdl=True, out=None, backend="cute-dsl")
         return None
     out_bf16 = (
@@ -1313,11 +1277,6 @@ def install_target_hooks(slots: frozenset[str]) -> None:
             "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head",
             _around_compute_lm_head,
         )
-        if _gemm_plan_over_autotune():
-            _register_once(
-                "sglang.srt.layers.quantization.unquant._bf16_low_m_autotune",
-                _around_bf16_low_m_autotune,
-            )
     _apply_registered_hooks()
 
 
