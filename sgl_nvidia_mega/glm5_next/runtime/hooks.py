@@ -1014,7 +1014,7 @@ def _lm_head_fi_bf16(
     Mirrors ``sglang...unquant._bf16_low_m_autotune``: served only under graph capture (or a
     prefill-graph scope); while FlashInfer is tuning, the call is profiled and None is returned
     so the caller's kernel still produces the dummy-run output."""
-    from sglang.srt.layers.quantization import unquant as _uq
+    import sglang.srt.layers.quantization.unquant as _uq
 
     mm_bf16 = _uq._mm_bf16
     if mm_bf16 is None:
