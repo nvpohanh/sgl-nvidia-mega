@@ -227,6 +227,137 @@ def _log_handback_once(slot: str, reason: str) -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# L2 weight prefetch under latency-bound phases (opt-in, bit-exact by construction)
+# ---------------------------------------------------------------------------
+# SGLANG_NVIDIA_MEGA_L2_PREFETCH=1 turns it on. At each fused AR+mHC boundary (latency-bound,
+# HBM idle) a side stream prefetches into L2 a share of the weights the next bandwidth-bound
+# op reads: the attention's first projections (KDA fused qkvbfg; MLA fused q_a/kv_a, q_b,
+# indexer, w_kc, o_proj) at the FFN(L-1)->Attn(L) boundary, the router + shared expert (or the
+# dense NVFP4 MLP) at the Attn(L)->FFN(L) boundary, and the KDA o_proj during the KDA cluster
+# core. The side stream joins back at the end of every decoder layer. Prefetch moves no data
+# into registers and writes nothing, so every output is bit-identical with it on or off.
+#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_MB      bytes per prefetch point (default 48)
+#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_MODE    strided (default) | head
+#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_POINTS  comma list of attn,ffn,oproj (default all)
+#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_MAX_M   only forwards with <= this many rows (default 16)
+#   SGLANG_NVIDIA_MEGA_L2_PREFETCH_BULK    1 = cp.async.bulk.prefetch.L2 (default), 0 = per line
+L2_PREFETCH_ENV = "SGLANG_NVIDIA_MEGA_L2_PREFETCH"
+_PF_STATE: dict[str, Any] = {}
+_PF_PLANS: dict[tuple[int, str], list] = {}
+
+
+def _pf_config() -> Optional[dict[str, Any]]:
+    cfg = _PF_STATE.get("cfg")
+    if cfg is not None:
+        return cfg or None
+    import os
+
+    if os.environ.get(L2_PREFETCH_ENV, "0").strip().lower() not in ("1", "true", "yes"):
+        _PF_STATE["cfg"] = {}
+        return None
+    from sgl_nvidia_mega.common import l2_prefetch
+
+    points = os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_POINTS", "attn,ffn,oproj")
+    cfg = {
+        "budget": l2_prefetch.env_mb("SGLANG_NVIDIA_MEGA_L2_PREFETCH_MB", 48),
+        "mode": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_MODE", "strided").strip(),
+        "points": frozenset(p.strip() for p in points.split(",") if p.strip()),
+        "max_m": int(os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_MAX_M", "16")),
+        "bulk": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_BULK", "1").strip() != "0",
+    }
+    _PF_STATE["cfg"] = cfg
+    if _is_rank0():
+        logger.info("NVIDIA megakernel: GLM-5.3-Flash L2 weight prefetch on: %s", cfg)
+    return cfg
+
+
+def _pf_prefetcher(device: torch.device) -> Optional[Any]:
+    """The side-stream prefetcher, created (and the kernel compiled) outside graph capture."""
+    pf = _PF_STATE.get("pf")
+    if pf is not None:
+        return pf
+    if torch.cuda.is_current_stream_capturing():
+        return None  # first use must be eager (warm-up forwards run before every capture)
+    from sgl_nvidia_mega.common import l2_prefetch
+
+    cfg = _pf_config()
+    l2_prefetch.precompile(device.index if device.index is not None else torch.cuda.current_device())
+    pf = l2_prefetch.SideStreamPrefetcher(device, use_bulk=cfg["bulk"])
+    _PF_STATE["pf"] = pf
+    return pf
+
+
+def _pf_params(module: Any, recurse: bool = False) -> list:
+    if module is None:
+        return []
+    out = [p for p in module.parameters(recurse=recurse)]
+    return [t for t in out if isinstance(t, torch.Tensor) and t.is_cuda and t.numel() * t.element_size() >= (64 << 10)]
+
+
+def _pf_layer_weights(layer: Any, point: str) -> list:
+    """Weights in the order the op after the prefetch point reads them."""
+    if point == "attn":
+        attn = getattr(layer, "self_attn", None)
+        if getattr(layer, "is_linear_attn", False):
+            fused = getattr(attn, "fused_qkvbfg_a_proj", None)
+            if fused is not None:
+                return _pf_params(fused)
+            return _pf_params(getattr(attn, "qkv_proj", None)) + _pf_params(getattr(attn, "fused_bfg_a_proj", None))
+        tensors = []
+        for name in ("fused_qkv_a_proj_with_mqa", "q_a_proj", "kv_a_proj_with_mqa", "q_b_proj"):
+            tensors += _pf_params(getattr(attn, name, None))
+        tensors += _pf_params(getattr(attn, "indexer", None), recurse=True)
+        for name in ("w_kc", "w_vc"):
+            t = getattr(attn, name, None)
+            if isinstance(t, torch.Tensor):
+                tensors.append(t)
+        tensors += _pf_params(getattr(attn, "o_proj", None))
+        return tensors
+    if point == "ffn":
+        mlp = getattr(layer, "mlp", None)
+        if hasattr(mlp, "experts"):
+            tensors = _pf_params(getattr(mlp, "gate", None))
+            shared = getattr(mlp, "shared_experts", None)
+            tensors += _pf_params(getattr(shared, "gate_up_proj", None))
+            tensors += _pf_params(getattr(shared, "down_proj", None))
+            return tensors
+        return _pf_params(getattr(mlp, "gate_up_proj", None)) + _pf_params(getattr(mlp, "down_proj", None))
+    if point == "oproj":
+        return _pf_params(getattr(layer, "o_proj", None))
+    return []
+
+
+def _pf_issue(module: Any, point: str, num_rows: int) -> None:
+    cfg = _pf_config()
+    if cfg is None or point not in cfg["points"] or num_rows > cfg["max_m"] or num_rows <= 0:
+        return
+    key = (id(module), point)
+    ranges = _PF_PLANS.get(key)
+    if ranges is None:
+        from sgl_nvidia_mega.common import l2_prefetch
+
+        spans = l2_prefetch.unique_spans(_pf_layer_weights(module, point))
+        if cfg["mode"] == "head":
+            ranges = l2_prefetch.head_ranges(spans, cfg["budget"])
+        else:
+            ranges = l2_prefetch.strided_ranges(spans, cfg["budget"])
+        _PF_PLANS[key] = ranges
+    if not ranges:
+        return
+    pf = _pf_prefetcher(torch.device("cuda", torch.cuda.current_device()))
+    if pf is None:
+        return
+    pf.issue(ranges)
+    _record_invocation("l2_prefetch")
+
+
+def _pf_join() -> None:
+    pf = _PF_STATE.get("pf")
+    if pf is not None:
+        pf.join()
+
+
 def register_moe_flash_module(mlp: Any) -> None:
     _MOE_FLASH_MODULES.add(id(mlp))
 
@@ -638,7 +769,7 @@ def _around_glm5_next_decoder_layer_forward(
         if deferred is not None:
             _materialize_deferred_ffn(stream, deferred[0], deferred[1])
             hidden_states = stream.residual
-        return original(
+        out = original(
             self,
             positions,
             hidden_states,
@@ -648,6 +779,8 @@ def _around_glm5_next_decoder_layer_forward(
             prev_topk_indices=prev_topk_indices,
             capture_output=capture_output,
         )
+        _pf_join()  # a hooked sub-module (KDA) may have prefetched
+        return out
 
     rt = get_oneshot_ar_mhc_runtime()
     reason = _decoder_layer_handback_reason(
@@ -658,7 +791,7 @@ def _around_glm5_next_decoder_layer_forward(
         if deferred is not None:
             _materialize_deferred_ffn(stream, deferred[0], deferred[1])
             hidden_states = stream.residual
-        return original(
+        out = original(
             self,
             positions,
             hidden_states,
@@ -668,9 +801,18 @@ def _around_glm5_next_decoder_layer_forward(
             prev_topk_indices=prev_topk_indices,
             capture_output=capture_output,
         )
+        _pf_join()  # a hooked sub-module (KDA) may have prefetched
+        return out
 
     # 1. FFN(L-1) -> Attn(L) boundary.
+    num_rows = (
+        _owed_num_tokens(deferred[1], hidden_states)
+        if deferred is not None
+        else int(hidden_states.shape[0])
+    )
     if deferred is not None:
+        # The boundary kernel is latency-bound: warm L2 with Attn(L)'s first weights meanwhile.
+        _pf_issue(self, "attn", num_rows)
         prev_mhc_state, owed = deferred
         boundary_kw = dict(
             residual=stream.residual,
@@ -734,6 +876,7 @@ def _around_glm5_next_decoder_layer_forward(
 
     # 3. Attn(L) -> FFN(L) boundary.
     attn_local = attn_out.partial if hasattr(attn_out, "partial") else attn_out
+    _pf_issue(self, "ffn", num_rows)
     x_normed, residual_out, next_comb, next_post = rt.run_ar_mhc(
         x_local=attn_local,
         residual=stream.residual,
@@ -759,6 +902,8 @@ def _around_glm5_next_decoder_layer_forward(
     with get_forward().scoped(defer_moe_finalize=not is_last):
         mlp_out = self.mlp(x_normed, forward_batch, mlp_alloc)
 
+    # Every prefetch of this layer retired long ago; join so a graph capture closes cleanly.
+    _pf_join()
     if not is_last:
         _stash_deferred_ffn(stream, my_mhc_state, mlp_out)
         return (stream.residual, topk_indices)
@@ -839,6 +984,9 @@ def _around_glm5_next_linear_attn_forward(
         fused_states = self.fused_bfg_a_proj(hidden_states)
         beta, fg_a_states = torch.split(fused_states, self.bfg_split_sizes, dim=-1)
 
+    # The KDA cluster core after this GEMM is latency-bound: warm L2 with o_proj meanwhile
+    # (joined at the end of the decoder layer).
+    _pf_issue(self, "oproj", int(hidden_states.shape[0]))
     f_a = fg_a_states[:, : self.head_dim].contiguous()
     g_a = fg_a_states[:, self.head_dim :].contiguous()
 
