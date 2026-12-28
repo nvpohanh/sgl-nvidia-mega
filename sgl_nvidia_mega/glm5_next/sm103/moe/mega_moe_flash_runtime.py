@@ -111,8 +111,10 @@ MOE_FP_ENV = "SGLANG_NVIDIA_MEGA_MOE_FAST_PACK"
 MOE_DEPTH_ENV = "SGLANG_NVIDIA_MEGA_MOE_RING_DEPTH"
 MOE_FP_MAX_M = 8  # engine_flash.FP_MAX_ROWS
 MOE_XPRE_ENV = "SGLANG_NVIDIA_MEGA_MOE_QUANT_BEFORE_WAIT"
-# H54 measurement only (eager servers): compare every fused router+route call with the stock path
-_H54_CHECK = os.environ.get("SGLANG_NVIDIA_MEGA_H54_CHECK", "").strip() == "1"
+# Test hook: run the stock router + route next to every fused call and count bitwise mismatches on the
+# device (graph-capturable); serving never sets it.
+ROUTER_FUSED_CHECK_ENV = "SGLANG_NVIDIA_MEGAKERNEL_ROUTER_FUSED_CHECK"
+_ROUTER_FUSED_CHECK = os.environ.get(ROUTER_FUSED_CHECK_ENV, "").strip() == "1"
 
 
 def _env_choice(name: str, allowed: Tuple[int, ...]) -> int:
@@ -241,12 +243,11 @@ class MegaMoeFlashRuntime:
         self.ids_buf = torch.empty((32, TOP_K), dtype=torch.int32, device=device)
         self.wts_buf = torch.empty((32, TOP_K), dtype=torch.float32, device=device)
 
-        # H54 (default off): router GEMM + top-8 route in one launch (router_route.py), built and
+        # Router GEMM + top-8 route in one launch (router_route.py, default off), built and
         # bitwise-checked in precompile_for_inter; None when off or declined.
-        from .router_route import router_fused_enabled, router_fused_fork_after
+        from .router_route import router_fused_enabled
 
         self.router_fused_requested = router_fused_enabled()
-        self.router_fused_fork_after = router_fused_fork_after()
         self.router_fused = None
         self._engine_cache: Dict[Tuple, object] = {}
         self._route_cache: Dict[Tuple[bool, bool], object] = {}
@@ -433,7 +434,7 @@ class MegaMoeFlashRuntime:
                         self._get_engine(inter, qa, swiglu_limit, True, lb, bb, True)
 
     def _build_router_fused(self) -> None:
-        """H54: build the fused router+route kernels and check them bitwise against tiny_gemm_bf16 +
+        """Build the fused router+route kernels and check them bitwise against tiny_gemm_bf16 +
         MoeRouteTop8_Flash on a random [288, 4096] router (the kernel takes the layer's weight as an
         argument, so one check covers every layer); decline (stay on the stock path) on any failure."""
         from .router_route import FusedRouterRoute, check, router_fused_max_m, stock_min_m
@@ -467,17 +468,17 @@ class MegaMoeFlashRuntime:
                     except Exception as exc:  # noqa: BLE001
                         why = f"build failed: {exc!r}"
         if why:
-            logger.warning("H54 fused router+route declined: %s", why)
+            logger.warning("fused router+route declined: %s", why)
             self.router_fused_requested = False
             self.router_fused = None
             return
         self.router_fused = fused
-        if _H54_CHECK:
+        if _ROUTER_FUSED_CHECK:
             from .router_route import DeviceCheck
 
-            self._h54_dev_check = DeviceCheck(self.device)
+            self._router_fused_dev_check = DeviceCheck(self.device)
         logger.info(
-            "H54 fused router+route active for M %d..%d (bitwise check vs tiny_gemm_bf16 + MoeRouteTop8_Flash PASS)",
+            "fused router+route active for M %d..%d (bitwise check vs tiny_gemm_bf16 + MoeRouteTop8_Flash PASS)",
             fused.min_rows,
             fused.max_rows,
         )
@@ -501,7 +502,7 @@ class MegaMoeFlashRuntime:
         )
 
     def launch_router_fused(self, gate, hidden_states, routing_bias, routed_scaling_factor) -> None:
-        """H54: ids/weights of every row into ids_buf/wts_buf (the pre-routed engine's inputs)."""
+        """Ids/weights of every row into ids_buf/wts_buf (the pre-routed engine's inputs)."""
         self.router_fused(
             hidden_states,
             gate.weight,
@@ -512,12 +513,12 @@ class MegaMoeFlashRuntime:
             None,
             torch.cuda.current_stream(hidden_states.device).cuda_stream,
         )
-        if _H54_CHECK:
-            if getattr(self, "_h54_dev_check", None) is None:
+        if _ROUTER_FUSED_CHECK:
+            if getattr(self, "_router_fused_dev_check", None) is None:
                 from .router_route import DeviceCheck
 
-                self._h54_dev_check = DeviceCheck(self.device)
-            self._h54_dev_check.run(
+                self._router_fused_dev_check = DeviceCheck(self.device)
+            self._router_fused_dev_check.run(
                 self, hidden_states, gate.weight, routing_bias, float(routed_scaling_factor), self.ids_buf, self.wts_buf
             )
 
@@ -591,13 +592,9 @@ class MegaMoeFlashRuntime:
             id_ptr = Int64(ids_arg.data_ptr())
             wt_ptr = Int64(wts_arg.data_ptr())
         elif fused_gate is not None:
-            # H54: router GEMM + top-8 in one launch (bitwise = tiny_gemm_bf16 + MoeRouteTop8_Flash);
-            # it releases its dependents after its own wait, so the XPRE engine may read x early.
-            # fused_gate=True: launch_router_fused already ran on this stream (before the shared fork).
-            if fused_gate is not True:
-                self.launch_router_fused(
-                    fused_gate, hidden_states, routing_bias, routed_scaling_factor
-                )
+            # Router GEMM + top-8 in one launch (bitwise = tiny_gemm_bf16 + MoeRouteTop8_Flash); it
+            # releases its dependents after its own wait, so a QUANT_BEFORE_WAIT engine may read x early.
+            self.launch_router_fused(fused_gate, hidden_states, routing_bias, routed_scaling_factor)
             xp = self.xpre and fq and fp
             eng = self._get_engine(
                 inter, qa, swiglu_limit, False, False, False, fq, fast_pack=fp, xpre=xp

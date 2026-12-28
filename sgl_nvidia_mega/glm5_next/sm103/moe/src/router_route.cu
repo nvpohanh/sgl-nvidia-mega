@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 // All rights reserved.
 //
-// H54: GLM-5.3-Flash MoE router GEMM + top-8 routing in one launch (one 16-CTA cluster), bit for bit
+// GLM-5.3-Flash MoE router GEMM + top-8 routing in one launch (one 16-CTA cluster), bit for bit
 // the outputs of SGLang's tiny_gemm_bf16 (tensor-core tiny_mma_kernel, FP32 logits) followed by
 // MoeRouteTop8_Flash (routing.py: sigmoid + correction bias, one group, top-8, normalized weights x
 // routed scale, BF16-rounded).
@@ -27,33 +27,17 @@
 //
 // PDL: dependents (the pre-routed MoE engine) are released right after this grid's own
 // griddepcontrol.wait (the producer of x has completed), as MoeRouteTop8_Flash(trigger_after_wait):
-// an engine that reads x before its own wait (H43 XPRE) stays correct; it reads ids/weights only
+// an engine that reads x before its own wait (QUANT_BEFORE_WAIT) stays correct; it reads ids/weights only
 // after its wait (this grid complete).
 
 #ifndef RR_MTILES
 #define RR_MTILES 1
-#endif
-// RR_PROF (bench only): %globaltimer stamps per CTA into prof[cta * 8 + k] (thread 0; owner warp 0 for 6, 7)
-#ifndef RR_PROF
-#define RR_PROF 0
 #endif
 // RR_FAST_TOPK (default 1): the owner CTA folds the 8 rank partials, sigmoid and key on 9 warps (one 32-expert
 // stripe each), then warp 0 selects with each lane's 9 keys pre-sorted (stable: key desc, stripe asc), so a round
 // reads the lane's head instead of scanning 9; same winners in the same order as top8_rows_288.
 #ifndef RR_FAST_TOPK
 #define RR_FAST_TOPK 1
-#endif
-#if RR_PROF
-#define RR_STAMP(k)                                                          \
-  do {                                                                       \
-    unsigned long long _t;                                                   \
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t));                   \
-    if (prof != nullptr) prof[ClusterRank() * 8 + (k)] = _t;                 \
-  } while (0)
-#else
-#define RR_STAMP(k) \
-  do {              \
-  } while (0)
 #endif
 
 namespace {
@@ -184,7 +168,7 @@ __device__ __forceinline__ float RoutingWeight(float scale, float score, float t
 extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     const unsigned short* __restrict__ x, const unsigned short* __restrict__ w, const float* __restrict__ bias,
     float scale, int* __restrict__ ids_out, float* __restrict__ weights_out, float* __restrict__ logits_out,
-    long long stride_x, unsigned int num_tokens, unsigned long long* __restrict__ prof) {
+    long long stride_x, unsigned int num_tokens) {
   extern __shared__ __align__(16) unsigned char smem[];
   __shared__ __align__(8) unsigned long long s_bar;
   unsigned short* const s_x = reinterpret_cast<unsigned short*>(smem + kOffX);
@@ -204,7 +188,6 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
   const unsigned int q = warp_id & 1;     // SGLang warps 2q, 2q + 1 of this rank
   const unsigned int chunk0 = rank * (kSliceK / kChunkK) + q * 4;  // 4 chunks: splits 4r+2q, 4r+2q+1
   const bool owner = cta < num_tokens;
-  if (threadIdx.x == 0) RR_STAMP(0);
 
   // the weight does not depend on the producer: all of it before the wait
   const unsigned short* w_row = w + static_cast<unsigned long long>(tile * kTileN + g) * kK + chunk0 * kChunkK + t * 16;
@@ -236,7 +219,6 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 
   asm volatile("griddepcontrol.wait;" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-  if (threadIdx.x == 0) RR_STAMP(1);
 
   // x slice -> shared memory (rows past num_tokens repeat the last row, as tiny_mma clamps)
   {
@@ -251,7 +233,6 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     }
   }
   __syncthreads();
-  if (threadIdx.x == 0) RR_STAMP(2);
 
   // p[u] for the warp's two splits u = 0, 1 (chunks 2u, 2u + 1 of the warp's 4), per token tile
   float p[2][kMTiles][4];
@@ -310,9 +291,7 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
   __syncthreads();
 
   // push S[rank] of every real token n into CTA n's inbox[rank][144 half + e]
-  if (threadIdx.x == 0) RR_STAMP(3);
   asm volatile("barrier.cluster.wait.aligned;" ::: "memory");  // the owners' mbarriers are initialized
-  if (threadIdx.x == 0) RR_STAMP(4);
   {
     const unsigned int bar = ToShared(&s_bar);
     const unsigned int inbox = ToShared(s_in) + (rank * kN + half * kHalfN) * 4u;
@@ -329,7 +308,6 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     }
   }
 
-  if (threadIdx.x == 0) RR_STAMP(5);
 #if RR_FAST_TOPK
   if (!owner || warp_id >= kPerLane) return;
   {
@@ -340,7 +318,6 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
         "@!p bra WAIT_%=;\n\t}\n" ::"r"(bar)
         : "memory");
   }
-  if (lane_id == 0 && warp_id == 0) RR_STAMP(6);
   const unsigned int n = cta;
   const unsigned int lane = lane_id;
   unsigned int* const s_key = reinterpret_cast<unsigned int*>(smem + kOffK);
@@ -411,7 +388,6 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
         "@!p bra WAIT_%=;\n\t}\n" ::"r"(bar)
         : "memory");
   }
-  if (lane_id == 0) RR_STAMP(6);
   const unsigned int n = cta;
   const unsigned int lane = lane_id;
   float scores[kPerLane];
@@ -468,10 +444,9 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     ids_out[n * kTopK + lane] = chosen;
     weights_out[n * kTopK + lane] = RoutingWeight(scale, mine, total);
   }
-  if (lane_id == 0) RR_STAMP(7);
 }
 
-// H54 measurement only (SGLANG_NVIDIA_MEGA_H54_CHECK=1): compare the fused outputs (a) with the stock path's (b) on
+// Test hook (SGLANG_NVIDIA_MEGAKERNEL_ROUTER_FUSED_CHECK=1): compare the fused outputs (a) with the stock path's (b) on
 // the device, CUDA-graph safe; counters live in mapped host memory: [0] calls, [1] calls that differ, [2 + m] calls
 // at m rows.
 extern "C" __global__ void glm5_router_route_cmp(const int* __restrict__ ids_a, const float* __restrict__ w_a,

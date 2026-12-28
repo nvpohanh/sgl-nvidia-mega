@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""H54: the MoE router GEMM and the top-8 route in one launch (``src/router_route.cu``).
+"""The MoE router GEMM and the top-8 route in one launch (``src/router_route.cu``).
 
 ``SGLANG_NVIDIA_MEGA_MOE_ROUTER_FUSED=1`` (default off) replaces, for the pre-routed engine path
 (M > FUSED_ROUTE_MAX_M), the two launches ``MoEGate.forward`` (SGLang ``tiny_gemm_bf16``, its
@@ -34,10 +34,6 @@ from sgl_nvidia_mega.common.jit import load as _load
 logger = logging.getLogger(__name__)
 
 ROUTER_FUSED_ENV = "SGLANG_NVIDIA_MEGA_MOE_ROUTER_FUSED"
-# 0 (default): the shared-expert fork comes before the fused kernel (alt waits for x only); 1: after it
-# (alt waits for router + route). 1 measured B1 +330 us/cycle at TP4 K5: the engine, released early by the
-# fused kernel's PDL trigger, fills the SMs and the shared expert waits behind it (H54 notes).
-ROUTER_FUSED_FORK_AFTER_ENV = "SGLANG_NVIDIA_MEGA_MOE_ROUTER_FUSED_FORK_AFTER"
 
 SOURCE = Path(__file__).resolve().parent / "src" / "router_route.cu"
 SYMBOL = "glm5_router_route"
@@ -60,10 +56,6 @@ def router_fused_enabled() -> bool:
     return os.environ.get(ROUTER_FUSED_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def router_fused_fork_after() -> bool:
-    return os.environ.get(ROUTER_FUSED_FORK_AFTER_ENV, "0").strip() not in ("", "0")
-
-
 def _smem_bytes(mtiles: int) -> int:
     tokens = 8 * mtiles
     size_x = tokens * (512 + 8) * 2
@@ -74,15 +66,15 @@ def _smem_bytes(mtiles: int) -> int:
 
 
 @cache
-def load_router_route(device_index: int, mtiles: int, prof: bool = False, fast_topk: bool = True):
+def load_router_route(device_index: int, mtiles: int, fast_topk: bool = True):
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
         torch.zeros(1, device=device)
         major, minor = torch.cuda.get_device_capability(device)
-        options = ("-std=c++17", f"-DRR_MTILES={mtiles}", f"-DRR_PROF={int(prof)}", f"-DRR_FAST_TOPK={int(fast_topk)}")
+        options = ("-std=c++17", f"-DRR_MTILES={mtiles}", f"-DRR_FAST_TOPK={int(fast_topk)}")
         cubin = _compile_source(
             SOURCE.read_text(),
-            f"glm5_router_route_m{mtiles}{'_prof' if prof else ''}{'' if fast_topk else '_slowtopk'}",
+            f"glm5_router_route_m{mtiles}{'' if fast_topk else '_slowtopk'}",
             f"sm_{major}{minor}a",
             options,
         )
@@ -126,13 +118,13 @@ def stock_min_m() -> Optional[int]:
 class FusedRouterRoute:
     """Router GEMM + top-8 for one GLM-5.3-Flash MoE gate (weight [288, 4096] BF16, FP32 bias)."""
 
-    def __init__(self, device: torch.device, min_rows: int, max_rows: int, prof: bool = False, fast_topk: bool = True):
+    def __init__(self, device: torch.device, min_rows: int, max_rows: int, fast_topk: bool = True):
         self.device = device
         self.min_rows = int(min_rows)
         self.max_rows = int(max_rows)
         idx = device.index if device.index is not None else torch.cuda.current_device()
         self.kernels = {
-            mt: load_router_route(idx, mt, prof, fast_topk) for mt in (1, 2) if 8 * (mt - 1) < self.max_rows
+            mt: load_router_route(idx, mt, fast_topk) for mt in (1, 2) if 8 * (mt - 1) < self.max_rows
         }
 
     @staticmethod
@@ -170,7 +162,6 @@ class FusedRouterRoute:
         weights_out: torch.Tensor,
         logits_out: Optional[torch.Tensor] = None,
         stream: Optional[int] = None,
-        prof: Optional[torch.Tensor] = None,
     ) -> None:
         m = int(x.shape[0])
         kernel = self.kernels[1 if m <= 8 else 2]
@@ -189,7 +180,6 @@ class FusedRouterRoute:
                 ctypes.c_void_p(0 if logits_out is None else logits_out.data_ptr()),
                 ctypes.c_int64(x.stride(0)),
                 ctypes.c_uint32(m),
-                ctypes.c_void_p(0 if prof is None else prof.data_ptr()),
             ],
             stream,
             cluster=(CTAS, 1, 1),
@@ -271,17 +261,17 @@ def get_fused_router_route(rt, gate, bias) -> Optional[FusedRouterRoute]:
                 if why:
                     fused = None
     if fused is None:
-        logger.warning("H54 fused router+route declined: %s", why)
+        logger.warning("fused router+route declined: %s", why)
     else:
         logger.info(
-            "H54 fused router+route active for M %d..%d (bitwise check PASS)", fused.min_rows, fused.max_rows
+            "fused router+route active for M %d..%d (bitwise check PASS)", fused.min_rows, fused.max_rows
         )
     _FUSED[key] = fused
     return fused
 
 
 class DeviceCheck:
-    """H54_CHECK: stock path + on-device bitwise compare per fused call (graph-capturable); counters in mapped host
+    """Test hook (SGLANG_NVIDIA_MEGAKERNEL_ROUTER_FUSED_CHECK): stock path + on-device bitwise compare per fused call (graph-capturable); counters in mapped host
     memory, logged by a daemon thread (no CUDA call off the main thread)."""
 
     def __init__(self, device: torch.device):
@@ -310,7 +300,7 @@ class DeviceCheck:
                 time.sleep(30)
                 v = list(self.host)
                 by_m = {m: v[2 + m] for m in range(self.n - 2) if v[2 + m]}
-                logger.warning("H54_CHECK dev=%d calls=%d bad=%d by_m=%s", self.rank, v[0], v[1], by_m)
+                logger.warning("ROUTER_FUSED_CHECK dev=%d calls=%d bad=%d by_m=%s", self.rank, v[0], v[1], by_m)
 
         threading.Thread(target=_log, daemon=True).start()
 

@@ -665,6 +665,28 @@ def test_moe_engine_option_combinations_are_checked():
     assert eng.knobs()["xpre"] and eng.knobs()["depth"] == 3
 
 
+def test_router_fused_env_defaults_off_and_max_m_clamps(monkeypatch):
+    from sgl_nvidia_mega.glm5_next.sm103.moe import router_route
+
+    monkeypatch.delenv(router_route.ROUTER_FUSED_ENV, raising=False)
+    monkeypatch.delenv(router_route.ROUTER_FUSED_MAX_M_ENV, raising=False)
+    assert not router_route.router_fused_enabled()
+    assert router_route.router_fused_max_m() == 8
+    monkeypatch.setenv(router_route.ROUTER_FUSED_ENV, "1")
+    assert router_route.router_fused_enabled()
+    monkeypatch.setenv(router_route.ROUTER_FUSED_MAX_M_ENV, "40")
+    assert router_route.router_fused_max_m() == router_route.MAX_ROWS
+
+
+def test_fused_router_route_declines_without_a_built_kernel():
+    x = torch.zeros(6, 4096, dtype=torch.bfloat16)
+    with patch.object(runtime_hooks, "get_mega_moe_flash_runtime", return_value=None):
+        assert not runtime_hooks._fused_router_route_ok(SimpleNamespace(), x)
+    rt = SimpleNamespace(router_fused=None, fused_route_max_m=4)
+    with patch.object(runtime_hooks, "get_mega_moe_flash_runtime", return_value=rt):
+        assert not runtime_hooks._fused_router_route_ok(SimpleNamespace(), x)
+
+
 def test_launch_mega_moe_fp32_passes_keyword_args_for_bypassed_and_standard():
     import inspect
 
