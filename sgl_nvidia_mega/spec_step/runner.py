@@ -138,7 +138,7 @@ SGLANG_READS = {
         "attn_backend_list",
     ),
     "srt/sampling/grammar_mask.py": ("_generate_token_bitmask",),
-    "kernels/ops/memory/small_copy.py": ("try_small_copy",),
+    "kernels/ops/memory/small_copy.py": ("try_small_copy", "write_host_ints"),
 }
 
 if TYPE_CHECKING:
@@ -1271,6 +1271,17 @@ class EagleStepCudaGraphRunner:
     def _load_simulated_accept_len(self, step: _StepGraph) -> None:
         from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 
+        if switches.enabled(switches.HOST_INTS_AS_KERNEL_ARGS):
+            # The drawn length travels as a kernel argument: one launch, no copy
+            # engine, no pinned ring. Same draw, same generator, once per replay.
+            from sglang.kernels.ops.memory.small_copy import write_host_ints
+
+            acc_len, method, max_len, generator = step.sim_draw_args
+            value = int(
+                sample_simulated_acc_len(acc_len, method, max_len, generator=generator)
+            )
+            write_host_ints((step.sim_accept_len,), ((value,),))
+            return
         if self._sim_host is None:
             self._sim_host = torch.empty(
                 _SIM_LEN_SLOTS, dtype=torch.int32, pin_memory=True
