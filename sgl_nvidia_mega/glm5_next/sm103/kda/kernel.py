@@ -180,7 +180,7 @@ class KdaClusterSplit:
 
         # schedule = (early, lanes, occ, C[, evict[, trigger[, owned_gates]]]); trigger 0 = PDL
         # dependents at entry only at B=1 (default), 1 = at entry for every B, 2 = never at
-        # entry. owned_gates=1 (H31): with fold_gate_proj, each CTA computes the folded g_b
+        # entry. owned_gates=1: with fold_gate_proj, each CTA computes the folded g_b
         # dot only for the tokens it writes (t % C == partition); others are never read.
         early, lanes, self.occupancy, cluster, evict, trigger, owned_gates = (
             *schedule, 0, 0, 0, 0
@@ -202,7 +202,7 @@ class KdaClusterSplit:
                 f"KdaClusterSplit requires cluster in (2, 3, 4, 8); got {self.cluster} "
                 "(use kda_decode_mtp + fused o_norm for C=1)"
             )
-        # C=3 (H31: TP4 B=3 -> 3 x 16 x 3 = 144 CTAs, one per SM): ragged split of the 128
+        # C=3 (TP4 B=3 -> 3 x 16 x 3 = 144 CTAs, one per SM): ragged split of the 128
         # value rows into 48 + 48 + 32; rows past 128 are computed on clamped operands and
         # never stored or sent, so every written value is the C=4 one bit for bit.
         self.ragged = self.cluster == 3

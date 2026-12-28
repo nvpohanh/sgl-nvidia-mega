@@ -31,20 +31,25 @@ SGLANG_READS = {
 
 logger = logging.getLogger(__name__)
 
-# Layer-megakernel step 1 (opt-in, default off). SGLANG_NVIDIA_MEGA_KDA_LMK=
-#   0  stock: the cluster path refuses SGLang's request-scoped ReplaySSM ring, so the verify
-#      falls back to cuBLAS f_b + kda_decode_mtp + cuBLAS g_b + layer_norm_gated.
-#   1  the cluster kernel takes the request ring rows (separate operand): f_b, conv,
-#      recurrence and the gated o_norm run in one launch; g_b stays a cuBLAS GEMV.
-#   2  1 + g_b_proj folded into the cluster kernel and no f_a/g_a copies (strided views).
-KDA_LMK_ENV = "SGLANG_NVIDIA_MEGA_KDA_LMK"
+# Opt-in cluster-verify levels (default off = level 0: the cluster path refuses SGLang's request-scoped
+# ReplaySSM ring, so the verify falls back to cuBLAS f_b + kda_decode_mtp + cuBLAS g_b + layer_norm_gated).
+#   SGLANG_NVIDIA_MEGA_KDA_CLUSTER_REQUEST_RING=1 (level 1): the cluster kernel takes the request ring rows
+#     (a separate operand), so f_b, conv, recurrence and the gated o_norm run in one launch; g_b stays a
+#     cuBLAS GEMV.
+#   SGLANG_NVIDIA_MEGA_KDA_CLUSTER_FOLD_GATE_PROJ=1 (level 2, implies level 1): g_b_proj is folded into the
+#     cluster kernel and f_a / g_a are read as strided views (no copies).
+KDA_CLUSTER_REQUEST_RING_ENV = "SGLANG_NVIDIA_MEGA_KDA_CLUSTER_REQUEST_RING"
+KDA_CLUSTER_FOLD_GATE_PROJ_ENV = "SGLANG_NVIDIA_MEGA_KDA_CLUSTER_FOLD_GATE_PROJ"
 
 
-def kda_lmk_level() -> int:
-    try:
-        return int(os.environ.get(KDA_LMK_ENV, "0").strip() or 0)
-    except ValueError:
-        return 0
+def _env_on(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def kda_cluster_level() -> int:
+    if _env_on(KDA_CLUSTER_FOLD_GATE_PROJ_ENV):
+        return 2
+    return 1 if _env_on(KDA_CLUSTER_REQUEST_RING_ENV) else 0
 
 
 def _is_sm103(device: torch.device) -> bool:
@@ -108,7 +113,7 @@ class KdaClusterVerifyRouter:
             fast_math=self.fast_math,
             separate_ring_index=self.separate_ring_index,
             zero_slot_valid=True,
-            g_b_weight=self.g_b_weight if kda_lmk_level() >= 2 else None,
+            g_b_weight=self.g_b_weight if kda_cluster_level() >= 2 else None,
         )
 
     def can_use_cluster(

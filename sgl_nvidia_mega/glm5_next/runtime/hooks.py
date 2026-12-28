@@ -14,7 +14,6 @@ from __future__ import annotations
 import copy
 import dataclasses
 import logging
-import os
 from typing import Any, Optional
 
 import torch
@@ -771,41 +770,18 @@ def _around_glm5_next_decoder_layer_forward(
 # ---------------------------------------------------------------------------
 # Slot 3: kda_cluster (SM103 CTA-cluster KDA verify)
 # ---------------------------------------------------------------------------
-_KDA_LMK: list[int] = []
+_KDA_CLUSTER_LEVEL: list[int] = []
 
 
-def _kda_lmk() -> int:
-    """SGLANG_NVIDIA_MEGA_KDA_LMK level (read once; see kda_cluster_integration.py)."""
-    if not _KDA_LMK:
+def _kda_cluster_level() -> int:
+    """Opt-in KDA cluster-verify level, read once (see kda_cluster_integration.kda_cluster_level)."""
+    if not _KDA_CLUSTER_LEVEL:
         from sgl_nvidia_mega.glm5_next.sm103.kda.kda_cluster_integration import (
-            kda_lmk_level,
+            kda_cluster_level,
         )
 
-        _KDA_LMK.append(kda_lmk_level())
-    return _KDA_LMK[0]
-
-
-# SGLANG_NVIDIA_MEGA_KDA_EARLY_HANDBACK=1: when the KDA backend is known to hand the verify back
-# for a static reason (the ReplaySSM request ring), hand the whole linear-attention forward back
-# at layer level instead. The layer-level hook path would otherwise run SGLang's verify with two
-# extra .contiguous() copies (f_a, g_a) and two separate f_b / g_b GEMMs, where SGLang's own
-# forward runs one strided bmm for both (fused_fg_b_proj). Same math (K=128 BF16 GEMMs, FP32
-# accumulate; only the cuBLAS kernel choice may differ), 3 kernels fewer per KDA layer.
-KDA_EARLY_HANDBACK_ENV = "SGLANG_NVIDIA_MEGA_KDA_EARLY_HANDBACK"
-_KDA_EARLY_HANDBACK = os.environ.get(KDA_EARLY_HANDBACK_ENV, "0").strip() not in ("", "0")
-
-
-def _kda_static_verify_handback(forward_batch: Any) -> Optional[str]:
-    backend = getattr(forward_batch, "attn_backend", None)
-    lin = getattr(backend, "linear_attn_backend", backend)
-    pool = getattr(lin, "state_pool", None)
-    if _kda_lmk() >= 1:
-        # lev3: the layer megakernel (SGLANG_NVIDIA_MEGA_KDA_LMK>=1) takes the request ring itself;
-        # it supersedes the early handback (both target the same kernels), so never hand back here.
-        return None
-    if pool is not None and bool(getattr(pool, "replayssm_request_ring", False)):
-        return "replayssm_request_ring(layer-level early handback)"
-    return None
+        _KDA_CLUSTER_LEVEL.append(kda_cluster_level())
+    return _KDA_CLUSTER_LEVEL[0]
 
 
 def _linear_attn_handback_reason(
@@ -815,10 +791,6 @@ def _linear_attn_handback_reason(
         return "forward_mode=idle"
     if not forward_batch.forward_mode.is_target_verify():
         return "forward_mode!=target_verify"
-    if _KDA_EARLY_HANDBACK:
-        static_reason = _kda_static_verify_handback(forward_batch)
-        if static_reason is not None:
-            return static_reason
     if getattr(forward_batch, "ragged_verify_layout", None) is not None:
         return "ragged_verify_layout"
     if getattr(forward_batch, "spec_info", None) is None:
@@ -881,7 +853,7 @@ def _around_glm5_next_linear_attn_forward(
         fused_states = self.fused_bfg_a_proj(hidden_states)
         beta, fg_a_states = torch.split(fused_states, self.bfg_split_sizes, dim=-1)
 
-    if _kda_lmk() >= 2:
+    if _kda_cluster_level() >= 2:
         # Strided views (16-B aligned rows); the cluster kernel and its folded g_b read them.
         f_a = fg_a_states[:, : self.head_dim]
         g_a = fg_a_states[:, self.head_dim :]
@@ -925,7 +897,7 @@ def _kda_verify_handback_reason(
     if getattr(forward_batch, "ragged_verify_layout", None) is not None:
         return "ragged_verify_layout"
     if backend.state_pool is not None and backend.state_pool.replayssm_request_ring:
-        if _kda_lmk() < 1:
+        if _kda_cluster_level() < 1:
             return "replayssm_request_ring"
         if getattr(backend.forward_metadata, "replayssm_ring_indices", None) is None:
             return "replayssm_request_ring_without_rows"
@@ -990,7 +962,7 @@ def _around_kda_forward_target_verify(
         mamba_cache_params.replayssm_g,
         mamba_cache_params.replayssm_beta,
     )
-    lmk = _kda_lmk()
+    level = _kda_cluster_level()
     ring_rows = None
     if self.state_pool is not None and self.state_pool.replayssm_request_ring:
         ring_rows = fm.replayssm_ring_indices[:num_req]
@@ -1008,7 +980,7 @@ def _around_kda_forward_target_verify(
         cu_seqlens=query_start_loc,
         query_width=draft_token_num,
         ring_rows=ring_rows,
-        fold_gate_proj=lmk >= 2 and router.executor.g_b_weight is not None,
+        fold_gate_proj=level >= 2 and router.executor.g_b_weight is not None,
     )
     _KDA_CLUSTER_CONSUMED.add(attn_key)
     _record_invocation("kda_cluster")

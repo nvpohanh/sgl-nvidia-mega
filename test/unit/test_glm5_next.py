@@ -441,6 +441,37 @@ def test_kda_cluster_schedule_supports_glm5_next_heads(num_heads, requests, expe
     assert cluster_size == expected_c
 
 
+def test_kda_cluster_level_env(monkeypatch):
+    from sgl_nvidia_mega.glm5_next.sm103.kda import kda_cluster_integration as kci
+
+    monkeypatch.delenv(kci.KDA_CLUSTER_REQUEST_RING_ENV, raising=False)
+    monkeypatch.delenv(kci.KDA_CLUSTER_FOLD_GATE_PROJ_ENV, raising=False)
+    assert kci.kda_cluster_level() == 0
+    monkeypatch.setenv(kci.KDA_CLUSTER_REQUEST_RING_ENV, "1")
+    assert kci.kda_cluster_level() == 1
+    monkeypatch.setenv(kci.KDA_CLUSTER_FOLD_GATE_PROJ_ENV, "1")
+    assert kci.kda_cluster_level() == 2
+    monkeypatch.delenv(kci.KDA_CLUSTER_REQUEST_RING_ENV)
+    assert kci.kda_cluster_level() == 2  # folding implies the request-ring operand
+
+
+@pytest.mark.parametrize("level", ["0", "1", "2"])
+def test_kda_tuned_verify_schedules_are_opt_in(monkeypatch, level):
+    monkeypatch.setenv(kda_verify.KDA_TUNED_SCHEDULES_ENV, level)
+    kda_verify._sched_overrides.cache_clear()
+    try:
+        b2 = kda_verify.select_verify_schedule(heads=16, requests=2, queries=6)
+        b1 = kda_verify.select_verify_schedule(heads=16, requests=1, queries=6)
+        tuned_b2 = kda_verify._TP4_BATCH_SCHEDULES[(16, 2)]
+        tuned_b1 = kda_verify._TP4_B1_SCHEDULES[(16, 1, 6)]
+        assert (b2 == tuned_b2) == (level in ("1", "2"))
+        assert (b1 == tuned_b1) == (level == "2")
+        # TP8 (8 heads) never takes the TP4 table
+        assert kda_verify.select_verify_schedule(heads=8, requests=2, queries=6) != tuned_b2
+    finally:
+        kda_verify._sched_overrides.cache_clear()
+
+
 def test_moe_and_mhc_constants_match_glm5_next():
     assert moe_constants.NUM_EXPERTS == 288
     assert moe_constants.HIDDEN == 4096
