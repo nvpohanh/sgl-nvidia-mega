@@ -476,14 +476,18 @@ def test_kda_persist_is_opt_in_and_build_options_are_checked(monkeypatch):
     from sgl_nvidia_mega.glm5_next.sm103.kda import persist as kda_persist
 
     monkeypatch.delenv(kda_persist.KDA_PERSIST_ENV, raising=False)
-    monkeypatch.delenv(kda_persist.KDA_PERSIST_OPTIONS_ENV, raising=False)
+    for env, _ in kda_persist.KDA_PERSIST_BUILD_OPTION_ENVS:
+        monkeypatch.delenv(env, raising=False)
     assert kda_persist.persist_level() == 0
     monkeypatch.setenv(kda_persist.KDA_PERSIST_ENV, "1")
     assert kda_persist.persist_level() == 1
-    # measured defaults per local head count, overridable as a comma list
+    # measured defaults per local head count; the named build options append in a fixed order
     assert kda_persist.default_defs(16) == ("S4",)
     assert kda_persist.default_defs(32) == ("ASYNCEPI", "C32", "S5")
-    monkeypatch.setenv(kda_persist.KDA_PERSIST_OPTIONS_ENV, "S4,PB,GOFF,EXITF2")
+    monkeypatch.setenv("SGLANG_NVIDIA_MEGA_KDA_PERSIST_GATE_OFF_CRITICAL_PATH", "1")
+    monkeypatch.setenv("SGLANG_NVIDIA_MEGA_KDA_PERSIST_BATCHED_K_POLL", "1")
+    assert kda_persist.default_defs(16) == ("S4", "PB", "GOFF")
+    monkeypatch.setenv("SGLANG_NVIDIA_MEGA_KDA_PERSIST_ACQUIRE_EXIT_TICKET", "1")
     assert kda_persist.default_defs(8) == ("S4", "PB", "GOFF", "EXITF2")
     assert kda_persist._split_defs(("S4", "PB", "GOFF")) == (4, ("PB", "GOFF"))
     kda_persist.check_build_options(8, ("PB", "GOFF", "EXITF2"))

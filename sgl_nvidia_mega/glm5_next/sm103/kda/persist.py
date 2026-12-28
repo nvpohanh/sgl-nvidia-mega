@@ -41,9 +41,15 @@ import torch
 logger = logging.getLogger(__name__)
 
 KDA_PERSIST_ENV = "SGLANG_NVIDIA_MEGA_KDA_PERSIST"
-# Comma-separated build options overriding default_defs(heads): S<n> (TMA ring stages) and the bit-exact
-# variants PB, GOFF, LON, PAIR, DYNT, ASYNCEPI, C32, NOTICKET, EXITF, EXITF2 (see check_build_options).
-KDA_PERSIST_OPTIONS_ENV = "SGLANG_NVIDIA_MEGA_KDA_PERSIST_OPTIONS"
+# Opt-in bit-exact build options, appended in this order to the per-head default build (see check_build_options):
+#   BATCHED_K_POLL          PB: batched tagged polls, static AB indexing, S_AB barrier
+#   GATE_OFF_CRITICAL_PATH  GOFF: the output gate on warps 8-9, off the recurrence's critical path
+#   ACQUIRE_EXIT_TICKET     EXITF2: generation bump at entry by the last-ticket CTA, acquire load + relaxed ticket RMW
+KDA_PERSIST_BUILD_OPTION_ENVS = (
+    ("SGLANG_NVIDIA_MEGA_KDA_PERSIST_BATCHED_K_POLL", "PB"),
+    ("SGLANG_NVIDIA_MEGA_KDA_PERSIST_GATE_OFF_CRITICAL_PATH", "GOFF"),
+    ("SGLANG_NVIDIA_MEGA_KDA_PERSIST_ACQUIRE_EXIT_TICKET", "EXITF2"),
+)
 
 DK, DV, HID = 128, 128, 4096
 KC = 1024
@@ -1366,10 +1372,13 @@ def core_smem(heads: int, ncore: int) -> int:
 
 def default_defs(heads: int) -> tuple:
     """Measured best per TP on GB300: TP4 LAMP 4 stages / 16 core CTAs; TP2 ASYNCEPI, 32 core CTAs, 5 stages."""
-    env = os.environ.get(KDA_PERSIST_OPTIONS_ENV)
-    if env is not None:
-        return tuple(d for d in env.split(",") if d.strip())
-    return ("ASYNCEPI", "C32", "S5") if heads == 32 else ("S4",)
+    base = ("ASYNCEPI", "C32", "S5") if heads == 32 else ("S4",)
+    named = tuple(
+        token
+        for env, token in KDA_PERSIST_BUILD_OPTION_ENVS
+        if os.environ.get(env, "0").strip().lower() in ("1", "true", "yes", "on")
+    )
+    return base + named
 
 
 def _split_defs(defs) -> tuple[int, tuple]:
