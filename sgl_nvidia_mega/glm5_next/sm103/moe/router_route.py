@@ -31,6 +31,16 @@ from sgl_nvidia_mega.common.jit import check as _check
 from sgl_nvidia_mega.common.jit import launch as _launch
 from sgl_nvidia_mega.common.jit import load as _load
 
+# What this module reads from SGLang, checked by test/unit/test_contract.py.
+SGLANG_READS = {
+    "kernels/ops/gemm/tiny_gemm.py": (
+        "_mma_min_m",
+        "_mma_schedule",
+        "tiny_gemm_bf16",
+    ),
+    "srt/runtime_context.py": ("get_exec",),
+}
+
 logger = logging.getLogger(__name__)
 
 ROUTER_FUSED_ENV = "SGLANG_NVIDIA_MEGA_MOE_ROUTER_FUSED"

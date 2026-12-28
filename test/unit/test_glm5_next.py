@@ -806,6 +806,9 @@ def test_around_moe_forward_normal_handles_both_sglang_signatures():
             runtime_hooks, "mega_nvfp4_moe_handback_reason", return_value=None
         ),
         patch.object(runtime_hooks, "_run_mega_moe_flash", side_effect=fake_run),
+        # The fake MoE has no real gate: keep the fused router+route out of the call
+        # (on a GPU host it would build the real MoE runtime).
+        patch.object(runtime_hooks, "_fused_router_route_ok", return_value=False),
     ):
         # Fast path engages even when SGLang passes leave_output_sum=False.
         out = runtime_hooks._around_moe_forward_normal(

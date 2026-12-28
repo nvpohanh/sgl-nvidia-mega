@@ -107,6 +107,9 @@ SGLANG_READS = {
         "BYPASSED",
         "STANDARD",
         "topk_config",
+        "output_format",
+        "_resolve_routing_inputs",
+        "is_expert_remapping_enabled",
         "apply_routed_scaling_factor_on_output",
         "forward_cuda",
         "topk_ids",
@@ -300,7 +303,7 @@ def _fused_router_route_ok(moe_module: Any, hidden_states: torch.Tensor) -> bool
     if rt is None or getattr(rt, "router_fused", None) is None:
         return False
     try:
-        from sglang.srt.layers.moe import topk as _T
+        import sglang.srt.layers.moe.topk as _T
 
         topk = moe_module.topk
         if topk.topk_config.output_format != _T.TopKOutputFormat.BYPASSED:

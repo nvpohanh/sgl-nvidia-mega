@@ -34,6 +34,7 @@ SGLANG_READS = {
         "quantize_hidden_states_fp4",
     ),
     "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
+    "srt/runtime_context.py": ("get_exec",),
     "srt/layers/moe/topk.py": (
         "TopKOutputFormat",
         "BYPASSED",
