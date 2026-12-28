@@ -1004,6 +1004,22 @@ def _lm_head_fi_enabled() -> bool:
     return os.environ.get(LM_HEAD_FI_ENV, "0").strip().lower() in ("1", "true", "yes")
 
 
+# SGLANG_NVIDIA_MEGA_LM_HEAD_FI_ALL_SHAPES=1 (with LM_HEAD_FI=1) also routes lm_head shapes the plan
+# leaves on SGLang's stock path, e.g. TP8's 19360x4096 vocab shard (cuBLAS, BF16 logits), but only when
+# SGLang would produce BF16 logits there (no FP32 lm_head / FP32 logits config): the stock kernel then
+# writes BF16 logits from an FP32 accumulator, as FlashInfer does (accumulation order only). GB300, cold,
+# graph: 19360x4096 M=1 25.21 -> 22.96 us, M=6 25.41 -> 23.61, M=12 25.67 -> 24.21.
+LM_HEAD_FI_ALL_SHAPES_ENV = "SGLANG_NVIDIA_MEGA_LM_HEAD_FI_ALL_SHAPES"
+
+
+def _lm_head_fi_all_shapes() -> bool:
+    return os.environ.get(LM_HEAD_FI_ALL_SHAPES_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 def _lm_head_fi_bf16(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -1043,14 +1059,20 @@ def _lm_head_fi_bf16(
     tuner = _uq._flashinfer_autotuner
     if not taken:
         if tuner is not None and tuner.is_tuning_mode:
-            mm_bf16(hidden_states, weight.T, None, pdl=True, out=None, backend="cute-dsl")
+            mm_bf16(
+                hidden_states, weight.T, None, pdl=True, out=None, backend="cute-dsl"
+            )
         return None
     out_bf16 = (
         out
-        if out is not None and out.dtype == torch.bfloat16 and tuple(out.shape) == (m, n)
+        if out is not None
+        and out.dtype == torch.bfloat16
+        and tuple(out.shape) == (m, n)
         else None
     )
-    return mm_bf16(hidden_states, weight.T, None, pdl=True, out=out_bf16, backend="cute-dsl")
+    return mm_bf16(
+        hidden_states, weight.T, None, pdl=True, out=out_bf16, backend="cute-dsl"
+    )
 
 
 def _around_compute_lm_head(
@@ -1086,12 +1108,15 @@ def _around_compute_lm_head(
                 _lm_head_fi_enabled()
                 and hidden_states.dim() == 2
                 and lm_head.weight.dim() == 2
-                and _GEMM_PLAN.tgv_decision(
-                    int(hidden_states.shape[0]),
-                    int(lm_head.weight.shape[0]),
-                    int(hidden_states.shape[1]),
+                and (
+                    _GEMM_PLAN.tgv_decision(
+                        int(hidden_states.shape[0]),
+                        int(lm_head.weight.shape[0]),
+                        int(hidden_states.shape[1]),
+                    )
+                    is True
+                    or (_lm_head_fi_all_shapes() and not want_fp32)
                 )
-                is True
             ):
                 fi_logits = _lm_head_fi_bf16(hidden_states, lm_head.weight, out)
                 if fi_logits is not None:
