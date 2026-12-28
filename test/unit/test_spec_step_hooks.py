@@ -57,7 +57,9 @@ def test_prepared_mamba_track_flag_lasts_one_step(replayed):
     batch = _decode_batch()
 
     def original(self, batch, on_publish, pp_proxy_tensors):
-        assert getattr(batch, MAMBA_TRACK_PREPARED_ATTR, False)  # the regular step sees it
+        assert getattr(
+            batch, MAMBA_TRACK_PREPARED_ATTR, False
+        )  # the regular step sees it
         calls.append("regular")
         return "regular"
 
@@ -88,13 +90,21 @@ def test_chain_verify_gets_a_device_length_provider(monkeypatch):
         got.append(kwargs)
 
     rng = object()
-    hooks.around_accept_draft_tree(original, post_verify_graphs=None, simulated_acc_len_rng=rng)
-    hooks.around_accept_draft_tree(original, post_verify_graphs=None, simulated_acc_len_rng=rng)
+    hooks.around_accept_draft_tree(
+        original, post_verify_graphs=None, simulated_acc_len_rng=rng
+    )
+    hooks.around_accept_draft_tree(
+        original, post_verify_graphs=None, simulated_acc_len_rng=rng
+    )
     first, second = (k["post_verify_graphs"] for k in got)
-    assert isinstance(first, hooks._DeviceSimLen) and first is second  # one provider per generator
+    assert (
+        isinstance(first, hooks._DeviceSimLen) and first is second
+    )  # one provider per generator
 
     graphs = object()
-    hooks.around_accept_draft_tree(original, post_verify_graphs=graphs, simulated_acc_len_rng=rng)
+    hooks.around_accept_draft_tree(
+        original, post_verify_graphs=graphs, simulated_acc_len_rng=rng
+    )
     assert got[-1]["post_verify_graphs"] is graphs
 
 
@@ -107,11 +117,17 @@ def test_chain_verify_leaves_real_acceptance_alone(monkeypatch):
 
 def test_forced_lengths_use_the_server_seeded_generator(monkeypatch):
     monkeypatch.setattr(spec_utils, "SIMULATE_ACC_LEN", 3.6)
-    monkeypatch.setattr(spec_utils, "simulated_acc_len_generator", lambda seed: ("gen", seed))
-    worker = SimpleNamespace(_simulated_acc_len_rng=None, target_worker=SimpleNamespace(random_seed=7))
+    monkeypatch.setattr(
+        spec_utils, "simulated_acc_len_generator", lambda seed: ("gen", seed)
+    )
+    worker = SimpleNamespace(
+        _simulated_acc_len_rng=None, target_worker=SimpleNamespace(random_seed=7)
+    )
     hooks._ensure_simulated_acc_len_rng(worker)
     assert worker._simulated_acc_len_rng == ("gen", 7)
-    kept = SimpleNamespace(_simulated_acc_len_rng="own", target_worker=SimpleNamespace(random_seed=7))
+    kept = SimpleNamespace(
+        _simulated_acc_len_rng="own", target_worker=SimpleNamespace(random_seed=7)
+    )
     hooks._ensure_simulated_acc_len_rng(kept)
     assert kept._simulated_acc_len_rng == "own"
 

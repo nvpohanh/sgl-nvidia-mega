@@ -1253,11 +1253,15 @@ class EagleStepCudaGraphRunner:
 
     @staticmethod
     def _simulated_accept_length_override(sim_accept_len, draw_args):
-        def simulated_accept_length(simulate_acc_len, simulate_acc_method, max_len, generator):
+        def simulated_accept_length(
+            simulate_acc_len, simulate_acc_method, max_len, generator
+        ):
             # Same draw arguments as the host-length override; the int64 [1] view the
             # fused chain reads is computed inside the graph from the int32 input.
             assert simulate_acc_len > 0.0
-            draw_args.append((simulate_acc_len, simulate_acc_method, max_len, generator))
+            draw_args.append(
+                (simulate_acc_len, simulate_acc_method, max_len, generator)
+            )
             return sim_accept_len.to(torch.int64)
 
         return simulated_accept_length
