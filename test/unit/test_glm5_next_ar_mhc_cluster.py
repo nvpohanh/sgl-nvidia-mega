@@ -159,3 +159,30 @@ def test_tp8_routes_by_cluster_path(tp8_cluster):
         assert ext.launches[-1][:2] == ("cluster_or_k1", 2) and rt.is_raw_comb(comb)
     else:
         assert ext.launches[-1][0] == "tp8_stock" and not rt.is_raw_comb(comb)
+
+
+@pytest.mark.parametrize("value", ["", "0", "1"])
+def test_parallel_poll_is_a_separate_build(monkeypatch, value):
+    built = {}
+
+    def fake_load(**kwargs):
+        built.update(kwargs)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(mhc_api, "load_sm103_cpp_extension", fake_load)
+    monkeypatch.setenv("SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_POLL", value)
+    mhc_api._build_ext("oneshot_ar_mhc_sm103_ext", "oneshot_ar_mhc_sm103.cu")
+    on = value == "1"
+    assert ("-DARMHC_PARALLEL_POLL" in built["extra_cuda_cflags"]) is on
+    assert built["name"] == built["build_subdir"] == "oneshot_ar_mhc_sm103_ext" + ("_ppoll" if on else "")
+    built.clear()
+    mhc_api._build_ext("oneshot_mnnvl_tp8_sm103_ext", "oneshot_mnnvl_tp8_sm103.cu")
+    assert "-DARMHC_PARALLEL_POLL" not in built["extra_cuda_cflags"]
+
+
+def test_parallel_tail_is_refused_without_its_prerequisites():
+    from pathlib import Path
+
+    cu = (Path(mhc_api.__file__).resolve().parent / "oneshot_ar_mhc_sm103.cu").read_text()
+    assert "SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL=1 needs SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL=1" in cu
+    assert "the parallel tail (SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL) needs world size 4 or 8" in cu

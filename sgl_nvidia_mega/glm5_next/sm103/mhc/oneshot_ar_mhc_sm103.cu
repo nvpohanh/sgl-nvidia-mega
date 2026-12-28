@@ -31,6 +31,10 @@ inline int pick_splits_k_oneshot(int M) {
 //   SGLANG_NVIDIA_MEGA_ARMHC_PUSH_TAIL=1      DSMEM push tail (no cluster barrier before CTA 0's tail)
 //   SGLANG_NVIDIA_MEGA_ARMHC_XFIRST=1         with PUSH_TAIL + EARLY_PDL: local-partial loads before the
 //                                              row_steps acquire load
+//   SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL=1  with XFIRST + PUSH_TAIL + EARLY_PDL (world size 4 and 8): shorter
+//                                              post-exchange chain (head parameters loaded before the PDL wait,
+//                                              early row_steps store, R_new streams on 4 warps, CTA-0 tail on
+//                                              256 threads)
 //   SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M=0  largest M routed to the multi-row cluster kernel (KERNEL 3R,
 //                                              RPC = ceil(M / co-resident clusters) rows per cluster, 2..4)
 //                                              when M is above the RPC=1 limit; 0 = off. Bit-identical to
@@ -62,12 +66,18 @@ static void cluster_mode_init() {
     const int early = env_int("SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL", 0);
     const int push = env_int("SGLANG_NVIDIA_MEGA_ARMHC_PUSH_TAIL", 0);
     const int xfirst = env_int("SGLANG_NVIDIA_MEGA_ARMHC_XFIRST", 0);
+    const int par_tail = env_int("SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL", 0);
+    TORCH_CHECK(!par_tail || (early && push && xfirst),
+                "SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL=1 needs SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL=1, "
+                "SGLANG_NVIDIA_MEGA_ARMHC_PUSH_TAIL=1 and SGLANG_NVIDIA_MEGA_ARMHC_XFIRST=1");
     g_cl.flags = (early ? oneshot_ar_mhc::kClFlagEarlyPdl : 0) | (push ? oneshot_ar_mhc::kClFlagPushTail : 0) |
-                 (xfirst ? oneshot_ar_mhc::kClFlagXFirst : 0);
+                 (xfirst ? oneshot_ar_mhc::kClFlagXFirst : 0) | (par_tail ? oneshot_ar_mhc::kClFlagParallelTail : 0);
     g_cl.rpc_max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M", 0);
 }
 
 static void cluster_prepare(int world_size) {
+    TORCH_CHECK(world_size != 2 || !(g_cl.flags & oneshot_ar_mhc::kClFlagParallelTail),
+                "oneshot_ar_mhc: the parallel tail (SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL) needs world size 4 or 8");
     g_cl.max_active = oneshot_ar_mhc::prepare_cluster_path(world_size);
     g_cl.max_active_rpc = oneshot_ar_mhc::prepare_cluster_rpc_path(world_size);
     g_cl.prepared_ws = world_size;

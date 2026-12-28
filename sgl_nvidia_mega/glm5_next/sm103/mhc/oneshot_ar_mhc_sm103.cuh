@@ -216,6 +216,28 @@ __device__ __forceinline__ uint4 ld_sys_u4(const uint4* addr) {
     return val;
 }
 
+// Parallel lane poll (-DARMHC_PARALLEL_POLL): "check every pending lane, then reload every lane still holding
+// the sentinel", instead of reloading each lane right after its own check. Same loads, same final (first
+// non-sentinel) values, same rank-order sum afterwards: bit-identical outputs. On the 2-tray W8 96-CTA exchange
+// the store -> seen one-way latency drops from 2.95 to 1.74 us.
+template <int kN>
+__device__ __forceinline__ void parallel_poll_wait(uint4 (&rq)[kN], const uint4* base, int64_t lane_stride_u4,
+                                            uint32_t need, unsigned long long deadline_ns) {
+    PollDeadline dl;
+    while (true) {
+        #pragma unroll
+        for (int r = 0; r < kN; ++r) {
+            if (((need >> r) & 1u) && !has_sentinel_u4(rq[r])) need &= ~(1u << r);
+        }
+        if (need == 0u) break;
+        if (dl.expired(deadline_ns)) __trap();
+        #pragma unroll
+        for (int r = 0; r < kN; ++r) {
+            if ((need >> r) & 1u) rq[r] = ld_sys_u4(base + static_cast<int64_t>(r) * lane_stride_u4);
+        }
+    }
+}
+
 __device__ __forceinline__ void multimem_st_sys_u4(uint4* mc_addr, uint4 val) {
     asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1, %2, %3, %4};"
                  :
@@ -1246,6 +1268,63 @@ __device__ __forceinline__ float mhc_head_16lane(
     return pre;
 }
 
+// Parallel tail (HOIST): mhc_head_16lane with hc_scale[0..2], hc_base[k], hc_base[4 + k], hc_base[8 + 4j + k] already in
+// registers (same instruction sequence and values).
+__device__ __forceinline__ float mhc_head_16lane_h(
+    int l16, const float* __restrict__ mix_row, float s0, float s1, float s2, float bk, float b4k, float bjk,
+    float rms_eps, float hc_eps, float hc_post_mult, float& post_out, float& c_out) {
+    const int k = l16 & 3;
+    const int j = l16 >> 2;
+    const float sq     = mix_row[24];
+    const float a_pre  = mix_row[k];
+    const float a_post = mix_row[4 + k];
+    const float a_comb = mix_row[8 + j * 4 + k];
+    constexpr float kInvK = 1.0f / static_cast<float>(kDimK);
+    constexpr float kNegLog2e = -1.44269502162933349609375f;
+    const float rsqrt_s = div_full(1.0f, sqrt_approx_ftz(fma_rn(kInvK, sq, rms_eps)));
+    float x_pre = fma_rn(mul_f32(a_pre, rsqrt_s), s0, bk);
+    const float pre = add_f32(div_full(1.0f, add_f32(ex2_approx(mul_f32(x_pre, kNegLog2e)), 1.0f)), hc_eps);
+    float x_post = fma_rn(mul_f32(a_post, rsqrt_s), s1, b4k);
+    float post = div_full(1.0f, add_f32(ex2_approx(mul_f32(x_post, kNegLog2e)), 1.0f));
+    post_out = mul_f32(post, hc_post_mult);
+    c_out = fma_rn(mul_f32(a_comb, rsqrt_s), s2, bjk);
+    return pre;
+}
+
+// Parallel tail (SPLITR): one output stream c of R_new for 8 elements (warp 0's expression, stream by stream).
+__device__ __forceinline__ uint4 armhc_rnew_stream(uint4 xv, const uint4 rv[4], float post_c, float c0, float c1,
+                                                   float c2, float c3) {
+    const __nv_bfloat162* xp  = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    const __nv_bfloat162* rp0 = reinterpret_cast<const __nv_bfloat162*>(&rv[0]);
+    const __nv_bfloat162* rp1 = reinterpret_cast<const __nv_bfloat162*>(&rv[1]);
+    const __nv_bfloat162* rp2 = reinterpret_cast<const __nv_bfloat162*>(&rv[2]);
+    const __nv_bfloat162* rp3 = reinterpret_cast<const __nv_bfloat162*>(&rv[3]);
+    uint4 out_u;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float2 xx = __bfloat1622float2(xp[k]);
+        const float2 r0 = __bfloat1622float2(rp0[k]);
+        const float2 r1 = __bfloat1622float2(rp1[k]);
+        const float2 r2 = __bfloat1622float2(rp2[k]);
+        const float2 r3 = __bfloat1622float2(rp3[k]);
+        float ax = __fmaf_rn(post_c, xx.x, __fmul_rn(c0, r0.x));
+        float ay = __fmaf_rn(post_c, xx.y, __fmul_rn(c0, r0.y));
+        ax = __fmaf_rn(c1, r1.x, ax);
+        ay = __fmaf_rn(c1, r1.y, ay);
+        ax = __fmaf_rn(c2, r2.x, ax);
+        ay = __fmaf_rn(c2, r2.y, ay);
+        ax = __fmaf_rn(c3, r3.x, ax);
+        ay = __fmaf_rn(c3, r3.y, ay);
+        op[k] = __floats2bfloat162_rn(ax, ay);
+    }
+    return out_u;
+}
+
+__device__ __forceinline__ void st_relaxed_gpu_u32(uint32_t* addr, uint32_t val) {
+    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(addr), "r"(val) : "memory");
+}
+
 // Tail: row softmax + Sinkhorn on the 16-lane layout (all 32 lanes must call it: full-mask shuffles,
 // lanes 16-31 mirror 0-15).
 template <int kSinkhornIters>
@@ -1288,13 +1367,28 @@ __global__ void finalize_raw_comb_kernel(const float* __restrict__ raw, float* _
 //            summation order, same thread mapping on CTA 0's tail.
 // kXFirst (with kTail 1): warp 0 issues its local-partial loads before the row_steps acquire load (one L2
 //        round trip off the AR send path; same values).
+// kParallelTail (with kTail 1 + kXFirst): shortens the chain after the exchange; bit-identical to the plain
+//        PUSH + XFIRST kernel. Four parts:
+//   HOIST:  CTA 0 warp 0 loads hc_scale / hc_base for the mHC head before griddepcontrol.wait;
+//   ESTEP:  CTA 0 writes row_steps[t] = step + 1 (relaxed) right after its mbarrier wait instead of a
+//           st.release after the x_normed stores (the next reader is the next boundary, which only reads it
+//           after the grid-completion flush of this one; every CTA of the row read it before its pushes);
+//   SPLITR: R_new's 4 output streams on 4 warps (0, 2, 3, 5) instead of warp 0 alone; every warp replays
+//           the per-lane sum-of-squares FMA chain from smem_r afterwards (same order, same values);
+//   T256:   the CTA-0 combine + RMSNorm on 256 threads (thread t + 128 takes vids j = 2, 3 of thread t and
+//           hands its bf16 values to thread t, which continues the same sequential FMA chain).
 template <int kWorldSize, int kSinkhornIters, int kDeferredMode, bool kEarlyTrigger, int kTail = 0,
-          bool kXFirst = false>
+          bool kXFirst = false, bool kParallelTail = false>
 __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
     const __grid_constant__ OneshotArMhcParams p) {
     static_assert(kWorldSize == 2 || kWorldSize == 4 || kWorldSize == 8);
     static_assert(kTail == 0 || kTail == 1);
     static_assert(!kXFirst || kTail == 1, "XFIRST needs the PUSH tail");
+    static_assert(!kParallelTail || kXFirst, "the parallel tail needs the PUSH + XFIRST kernel");
+    constexpr bool kHoist = kParallelTail;
+    constexpr bool kEStep = kParallelTail;
+    constexpr bool kSplitR = kParallelTail;
+    constexpr bool kT256 = kParallelTail;
     const int tid = threadIdx.x;   // 0..255
     const int warp = tid >> 5;     // 0..7
     const int lane = tid & 31;
@@ -1316,6 +1410,8 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
     __shared__ __align__(16) uint4 smem_recv_r[kRecvR];
     __shared__ __align__(16) float smem_recv_p[kRecvP];
     __shared__ __align__(8) unsigned long long smem_mbar[1];
+    __shared__ __align__(16) uint4 smem_xv[kSplitR ? 32 : 1];     // SPLITR: x (bf16) per lane
+    __shared__ __align__(16) uint4 smem_hi[kT256 ? 128 * 2 : 1];  // T256: high-half combine values
     // CTA 0 expects 16 x (R_new 2048 B + 50 partials x 4 B).
     constexpr uint32_t kTxPart = static_cast<uint32_t>(kClCtas * (kClSub * kChannels) * 4);
     constexpr uint32_t kTx0 = static_cast<uint32_t>(kClCtas * 4 * 32 * 16) + kTxPart;
@@ -1342,13 +1438,38 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
         for (int c = 0; c < 6; ++c) w[st][c] = ld_global_nc_f4(fn[c] + st * kHidden + h_base_w + lane * 4);
     }
     uint4 nw[4];
-    if (cr == 0 && tid < 128) {
+    if constexpr (kT256) {
+        // thread tl + 128 * h holds vids tl + 128 * (2h + {0, 1})
+        if (cr == 0) {
+            #pragma unroll
+            for (int jj = 0; jj < 2; ++jj)
+                nw[jj] = reinterpret_cast<const uint4*>(p.norm_weight)[(tid & 127) + ((tid >> 7) * 2 + jj) * 128];
+        }
+    } else if (cr == 0 && tid < 128) {
         #pragma unroll
         for (int j = 0; j < 4; ++j) nw[j] = reinterpret_cast<const uint4*>(p.norm_weight)[tid + j * 128];
+    }
+    // HOIST: static mHC head parameters of lane (j = l16 >> 2, k = l16 & 3), loaded before the PDL wait.
+    float hz_s0 = 0.f, hz_s1 = 0.f, hz_s2 = 0.f, hz_bk = 0.f, hz_b4k = 0.f, hz_bjk = 0.f;
+    if constexpr (kHoist) {
+        if (cr == 0 && warp == 0) {
+            const int l16 = lane & 15;
+            hz_s0 = __ldg(p.hc_scale + 0);
+            hz_s1 = __ldg(p.hc_scale + 1);
+            hz_s2 = __ldg(p.hc_scale + 2);
+            hz_bk = __ldg(p.hc_base + (l16 & 3));
+            hz_b4k = __ldg(p.hc_base + 4 + (l16 & 3));
+            hz_bjk = __ldg(p.hc_base + 8 + (l16 >> 2) * 4 + (l16 & 3));
+        }
     }
 
     pdl_wait();
     if constexpr (kEarlyTrigger) pdl_trigger();
+    // ESTEP: CTA 0 warp 7 reads row t's step itself (no writer of row_steps[t] runs before its own store).
+    uint32_t step_w7 = 0u;
+    if constexpr (kEStep) {
+        if (cr == 0 && tid == 224) step_w7 = ld_acquire_gpu_u32(p.row_steps + t);
+    }
     if constexpr (kTail == 1) cluster_wait_acquire();
     // Push targets: CTA 0's buffers.
     const uint32_t recv_r0 = (kTail == 1) ? mapa_shared_cluster(smem_addr_u32(&smem_recv_r[0]), 0u) : 0u;
@@ -1541,6 +1662,19 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
             #pragma unroll
             for (int i = 0; i < 8; ++i) acc_x[i] = 0.0f;
             const int64_t slot_off = static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off;
+#ifdef ARMHC_PARALLEL_POLL
+            // Parallel poll: issue the 7 lane loads at once, then re-poll only the lanes still holding the
+            // sentinel, instead of one dependent L2 round trip per lane. Same values, same rank-order sum.
+            uint4 rq[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r != p.rank) rq[r] = ld_sys_u4(p.my_buf + slot_off + static_cast<int64_t>(r) * p.lane_stride_u4);
+                else rq[r] = local_u4;
+            }
+            parallel_poll_wait<8>(rq, p.my_buf + slot_off, p.lane_stride_u4, 0xffu & ~(1u << p.rank), p.deadline_ns);
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) acc_u4_fp32(acc_x, rq[r]);
+#else
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 uint4 rp;
@@ -1557,6 +1691,7 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
                 }
                 acc_u4_fp32(acc_x, rp);
             }
+#endif
         } else {
         const __nv_bfloat162* lb2 = reinterpret_cast<const __nv_bfloat162*>(&local_u4);
         #pragma unroll
@@ -1579,6 +1714,15 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
             acc_u4_fp32(acc_x, r0);
         } else {
             const int64_t recv_base = static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off;
+#ifdef ARMHC_PARALLEL_POLL
+            // Parallel poll (see the kWorldSize == 8 branch): same values, same lane-order sum.
+            uint4 rq[3];
+            #pragma unroll
+            for (int lane_id = 0; lane_id < 3; ++lane_id) rq[lane_id] = ld_sys_u4(p.my_buf + recv_base + lane_id * p.lane_stride_u4);
+            parallel_poll_wait<3>(rq, p.my_buf + recv_base, p.lane_stride_u4, 0x7u, p.deadline_ns);
+            #pragma unroll
+            for (int lane_id = 0; lane_id < 3; ++lane_id) acc_u4_fp32(acc_x, rq[lane_id]);
+#else
             #pragma unroll
             for (int lane_id = 0; lane_id < 3; ++lane_id) {
                 const uint4* poll_ptr = p.my_buf + recv_base + lane_id * p.lane_stride_u4;
@@ -1590,6 +1734,7 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
                 }
                 acc_u4_fp32(acc_x, rp);
             }
+#endif
         }
         if (p.comb_in_raw) {
             asm volatile("bar.sync 1, 64;" ::: "memory");
@@ -1598,13 +1743,23 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
         }
 
         const uint4 xv = pack_fp32_to_u4(acc_x);
+        __nv_bfloat16* r_out_row = p.residual_out + static_cast<int64_t>(t) * kDimK;
+        if constexpr (kSplitR) {
+            // SPLITR: hand x to the stream-1..3 warps (2, 3, 5), then stream 0 here. The sum of squares follows
+            // after the block barrier (from smem_r).
+            smem_xv[lane] = xv;
+            asm volatile("bar.arrive 2, 128;" ::: "memory");
+            const uint4 out_u = armhc_rnew_stream(xv, rv, post[0], comb[0], comb[4], comb[8], comb[12]);
+            *reinterpret_cast<uint4*>(r_out_row + h_off) = out_u;
+            *reinterpret_cast<uint4*>(&smem_r[0][lane * 8]) = out_u;
+            st_async_u4(recv_r0 + static_cast<uint32_t>(((cr * 4 + 0) * 32 + lane) * 16), out_u, mbar0_c0);
+        } else {
         const __nv_bfloat162* xp  = reinterpret_cast<const __nv_bfloat162*>(&xv);
         const __nv_bfloat162* rp0 = reinterpret_cast<const __nv_bfloat162*>(&rv[0]);
         const __nv_bfloat162* rp1 = reinterpret_cast<const __nv_bfloat162*>(&rv[1]);
         const __nv_bfloat162* rp2 = reinterpret_cast<const __nv_bfloat162*>(&rv[2]);
         const __nv_bfloat162* rp3 = reinterpret_cast<const __nv_bfloat162*>(&rv[3]);
 
-        __nv_bfloat16* r_out_row = p.residual_out + static_cast<int64_t>(t) * kDimK;
         #pragma unroll
         for (int c = 0; c < 4; ++c) {
             uint4 out_u;
@@ -1652,8 +1807,56 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
                              mbar0_c0);
             }
         }
+        }  // !kSplitR (R_new streams + sum of squares)
+    } else if (kSplitR && (warp == 2 || warp == 3 || warp == 5)) {
+        // SPLITR stream warps: stream c = 1 (warp 2), 2 (warp 3), 3 (warp 5) of the 8 elements of each lane.
+        const int c = (warp == 2) ? 1 : (warp == 3) ? 2 : 3;
+        const int h_off = cr * kClSlice + lane * 8;
+        const float post_c = __ldg(p.prev_post + static_cast<int64_t>(t) * 4 + c);
+        float cm[4];
+        if (!p.comb_in_raw) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) cm[i] = __ldg(p.prev_comb + static_cast<int64_t>(t) * 16 + i * 4 + c);
+        }
+        const __nv_bfloat16* r_in_row = p.residual + static_cast<int64_t>(t) * kDimK;
+        uint4 rv[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) rv[r] = *reinterpret_cast<const uint4*>(r_in_row + r * kHidden + h_off);
+        asm volatile("bar.sync 2, 128;" ::: "memory");
+        if (p.comb_in_raw) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) cm[i] = smem_comb[i * 4 + c];
+        }
+        const uint4 xv = smem_xv[lane];
+        const uint4 out_u = armhc_rnew_stream(xv, rv, post_c, cm[0], cm[1], cm[2], cm[3]);
+        __nv_bfloat16* r_out_row = p.residual_out + static_cast<int64_t>(t) * kDimK;
+        *reinterpret_cast<uint4*>(r_out_row + c * kHidden + h_off) = out_u;
+        *reinterpret_cast<uint4*>(&smem_r[c][lane * 8]) = out_u;
+        st_async_u4(recv_r0 + static_cast<uint32_t>(((cr * 4 + c) * 32 + lane) * 16), out_u, mbar0_c0);
     }
     __syncthreads();
+    // SPLITR: replay warp 0's per-lane sum-of-squares chain (stream-major, element pairs, as the warp-0 loop
+    // above) from smem_r; pushed after the dot partials.
+    float sqz = 0.0f;
+    if constexpr (kSplitR) {
+        // computed by every warp (warp-uniform straight-line code, so the compiler can interleave it with the dot);
+        // only warp 0's value is pushed.
+        {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint4 u = *reinterpret_cast<const uint4*>(&smem_r[c][lane * 8]);
+                const __nv_bfloat162* op = reinterpret_cast<const __nv_bfloat162*>(&u);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float2 rf = __bfloat1622float2(op[k]);
+                    sqz = __fmaf_rn(rf.x, rf.x, sqz);
+                    sqz = __fmaf_rn(rf.y, rf.y, sqz);
+                }
+            }
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) sqz = __fadd_rn(sqz, __shfl_xor_sync(0xffffffffu, sqz, off));
+        }
+    }
 
     // ---- Phase 1b: hc_fn dot, weights already in registers (KERNEL 1, kDotIters = 1).
     float acc[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -1687,6 +1890,12 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
             st_async_f32(recv_p0 + static_cast<uint32_t>(((cr * kClSub + sub) * 32 + wq + lane * 4) * 4), pv,
                          mbar0_c0);
         }
+        if constexpr (kSplitR) {
+            if (warp == 0 && (lane & 15) == 0) {
+                st_async_f32(recv_p0 + static_cast<uint32_t>(((cr * kClSub + (lane >> 4)) * 32 + 24) * 4), sqz,
+                             mbar0_c0);
+            }
+        }
     }
     if constexpr (kTail == 1) {
         if (cr != 0) {
@@ -1702,6 +1911,10 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
             }
         }
         cluster_arrive_relaxed();  // phase B: peers may exit (CTA 0 waits for it at its end)
+        if constexpr (kEStep) {
+            // ESTEP: mbar0 complete => every CTA of the row read row_steps[t] before its pushes.
+            if (tid == 224) st_relaxed_gpu_u32(p.row_steps + t, step_w7 + 1u);
+        }
     } else {
     if (lane == 0) {
         #pragma unroll
@@ -1741,7 +1954,17 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
         smem_mix[lane] = sum_v;
         __syncwarp();
     }
-    if (tid < 128) {
+    if constexpr (kT256) {
+        #pragma unroll
+        for (int jj = 0; jj < 2; ++jj) {
+            const int vid = (tid & 127) + ((tid >> 7) * 2 + jj) * 128;
+            const int rb = (vid >> 5) * 4 * 32 + (vid & 31);
+            r0[jj] = smem_recv_r[rb + 0 * 32];
+            r1[jj] = smem_recv_r[rb + 1 * 32];
+            r2[jj] = smem_recv_r[rb + 2 * 32];
+            r3[jj] = smem_recv_r[rb + 3 * 32];
+        }
+    } else if (tid < 128) {
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int vid = tid + j * 128;
@@ -1766,8 +1989,13 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
         float pre;
         if (p.comb_out_raw) {
             float post_v, c_v;
-            pre = mhc_head_16lane(lane & 15, smem_mix, p.hc_scale, p.hc_base, p.rms_eps, p.hc_eps,
-                                  p.hc_post_mult, post_v, c_v);
+            if constexpr (kHoist) {
+                pre = mhc_head_16lane_h(lane & 15, smem_mix, hz_s0, hz_s1, hz_s2, hz_bk, hz_b4k, hz_bjk, p.rms_eps,
+                                        p.hc_eps, p.hc_post_mult, post_v, c_v);
+            } else {
+                pre = mhc_head_16lane(lane & 15, smem_mix, p.hc_scale, p.hc_base, p.rms_eps, p.hc_eps,
+                                      p.hc_post_mult, post_v, c_v);
+            }
             if (lane < 16) {
                 if (lane < 4) p.next_post[static_cast<int64_t>(t) * 4 + lane] = post_v;
                 p.next_comb[static_cast<int64_t>(t) * 16 + lane] = c_v;
@@ -1781,6 +2009,86 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
     }
     __syncthreads();
 
+    if constexpr (kT256) {
+        // T256: thread tl (< 128) holds vids j = 0, 1 of the 128-thread tail's thread tl, thread tl + 128 its j = 2, 3.
+        const float q0 = smem_pre[0], q1 = smem_pre[1], q2 = smem_pre[2], q3 = smem_pre[3];
+        const int tl = tid & 127;
+        const bool hi = tid >= 128;
+        float vh[2][8];
+        uint4 hb[2];
+        float ssq = 0.0f;
+        #pragma unroll
+        for (int jj = 0; jj < 2; ++jj) {
+            const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&r0[jj]);
+            const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&r1[jj]);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&r2[jj]);
+            const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&r3[jj]);
+            __nv_bfloat162* hp = reinterpret_cast<__nv_bfloat162*>(&hb[jj]);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 f0 = __bfloat1622float2(b0[k]);
+                const float2 f1 = __bfloat1622float2(b1[k]);
+                const float2 f2 = __bfloat1622float2(b2[k]);
+                const float2 f3 = __bfloat1622float2(b3[k]);
+                float cx = __fmaf_rn(q3, f3.x, __fmaf_rn(q2, f2.x, __fmaf_rn(q1, f1.x, __fmul_rn(q0, f0.x))));
+                float cy = __fmaf_rn(q3, f3.y, __fmaf_rn(q2, f2.y, __fmaf_rn(q1, f1.y, __fmul_rn(q0, f0.y))));
+                const __nv_bfloat162 cb = __floats2bfloat162_rn(cx, cy);
+                hp[k] = cb;
+                const float2 crr = __bfloat1622float2(cb);
+                vh[jj][2 * k]     = crr.x;
+                vh[jj][2 * k + 1] = crr.y;
+                ssq = __fmaf_rn(crr.x, crr.x, ssq);
+                ssq = __fmaf_rn(crr.y, crr.y, ssq);
+            }
+        }
+        if (hi) {
+            smem_hi[tl * 2 + 0] = hb[0];
+            smem_hi[tl * 2 + 1] = hb[1];
+            asm volatile("bar.arrive 3, 256;" ::: "memory");
+        } else {
+            asm volatile("bar.sync 3, 256;" ::: "memory");
+            #pragma unroll
+            for (int jj = 0; jj < 2; ++jj) {
+                const uint4 u = smem_hi[tl * 2 + jj];
+                const __nv_bfloat162* hp = reinterpret_cast<const __nv_bfloat162*>(&u);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float2 crr = __bfloat1622float2(hp[k]);
+                    ssq = __fmaf_rn(crr.x, crr.x, ssq);
+                    ssq = __fmaf_rn(crr.y, crr.y, ssq);
+                }
+            }
+        }
+        if (!hi) {
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) ssq = __fadd_rn(ssq, __shfl_xor_sync(0xffffffffu, ssq, off));
+            if (lane == 0) smem_nsq[warp] = ssq;
+        }
+        __syncthreads();
+        {
+            float total = __fadd_rn(__fadd_rn(smem_nsq[0], smem_nsq[1]), __fadd_rn(smem_nsq[2], smem_nsq[3]));
+            float mean, inv_rms;
+            asm("div.full.f32 %0, %1, %2;" : "=f"(mean) : "f"(total), "f"(4096.0f));
+            asm("add.f32 %0, %1, %2;" : "=f"(mean) : "f"(mean), "f"(p.norm_eps));
+            asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(inv_rms) : "f"(mean));
+            __nv_bfloat16* y_row = p.x_normed + static_cast<int64_t>(t) * kHidden;
+            #pragma unroll
+            for (int jj = 0; jj < 2; ++jj) {
+                const int vid = tl + ((tid >> 7) * 2 + jj) * 128;
+                const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&nw[jj]);
+                uint4 out_u;
+                __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float2 wf = __bfloat1622float2(wp[k]);
+                    op[k] = __floats2bfloat162_rn(
+                        __fmul_rn(__fmul_rn(vh[jj][2 * k],     inv_rms), wf.x),
+                        __fmul_rn(__fmul_rn(vh[jj][2 * k + 1], inv_rms), wf.y));
+                }
+                *reinterpret_cast<uint4*>(y_row + vid * 8) = out_u;
+            }
+        }
+    } else {
     const float p0 = smem_pre[0], p1 = smem_pre[1], p2 = smem_pre[2], p3 = smem_pre[3];
     float val[4][8];
     float sum_sq = 0.0f;
@@ -1844,25 +2152,31 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
         }
     }
 
-    __syncthreads();
-    if (tid == 0) {
-        // Every CTA of this row read row_steps[t] before cluster barrier #1.
-        st_release_gpu_u32(p.row_steps + t, step + 1u);
+    }
+    if constexpr (!kEStep) {
+        __syncthreads();
+        if (tid == 0) {
+            // Every CTA of this row read row_steps[t] before cluster barrier #1.
+            st_release_gpu_u32(p.row_steps + t, step + 1u);
+        }
     }
     if constexpr (!kEarlyTrigger) pdl_trigger();
     cluster_wait_acquire();
 }
 
-template <int kWorldSize, int kDeferredMode, bool kEarlyTrigger, int kTail = 0, bool kXFirst = false>
+template <int kWorldSize, int kDeferredMode, bool kEarlyTrigger, int kTail = 0, bool kXFirst = false,
+          bool kParallelTail = false>
 inline cudaError_t set_cluster_attr() {
     return cudaFuncSetAttribute(
-        oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kEarlyTrigger, kTail, kXFirst>,
+        oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kEarlyTrigger, kTail, kXFirst, kParallelTail>,
         cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
 }
 
-template <int kWorldSize, int kDeferredMode, bool kEarlyTrigger, int kTail = 0, bool kXFirst = false>
+template <int kWorldSize, int kDeferredMode, bool kEarlyTrigger, int kTail = 0, bool kXFirst = false,
+          bool kParallelTail = false>
 inline cudaError_t launch_cluster_impl(const OneshotArMhcParams& p, cudaStream_t stream) {
-    auto kern = oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kEarlyTrigger, kTail, kXFirst>;
+    auto kern = oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kEarlyTrigger, kTail, kXFirst,
+                                              kParallelTail>;
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(kClCtas, p.M, 1);
     cfg.blockDim = dim3(kClThreads, 1, 1);
@@ -1882,18 +2196,31 @@ inline cudaError_t launch_cluster_impl(const OneshotArMhcParams& p, cudaStream_t
 
 
 // Cluster flags (set_ar_mhc_cluster_mode / the SGLANG_NVIDIA_MEGA_ARMHC_* env): bit1 early PDL trigger,
-// bit2 PUSH tail (kTail 1), bit9 XFIRST (with bit1 + bit2). Every variant is bit-identical to KERNEL 1 at
-// splits_k 32.
+// bit2 PUSH tail (kTail 1), bit9 XFIRST (with bit1 + bit2), bit10 parallel tail (with bit1 + bit2 + bit9;
+// world size 4 and 8). Every variant is bit-identical to KERNEL 1 at splits_k 32.
 constexpr int kClFlagEarlyPdl = 2;
 constexpr int kClFlagPushTail = 4;
 constexpr int kClFlagXFirst = 512;
+constexpr int kClFlagParallelTail = 1024;
+
+// The parallel tail is built for world size 4 and 8 only.
+template <int W, int D>
+inline cudaError_t launch_cluster_parallel_tail(const OneshotArMhcParams& p, cudaStream_t stream) {
+    if constexpr (W == 2) {
+        return cudaErrorInvalidValue;
+    } else {
+        return launch_cluster_impl<W, D, true, 1, true, true>(p, stream);
+    }
+}
 
 inline cudaError_t launch_oneshot_ar_mhc_cluster(
     const OneshotArMhcParams& p, int world_size, int flags, cudaStream_t stream, int deferred_mode) {
     const bool early = (flags & kClFlagEarlyPdl) != 0;
     const bool push = (flags & kClFlagPushTail) != 0;
     const bool xfirst = early && push && (flags & kClFlagXFirst) != 0;
+    const bool par_tail = xfirst && (flags & kClFlagParallelTail) != 0;
 #define CL_DISPATCH_F(W, D)                                                              \
+    if (par_tail) return launch_cluster_parallel_tail<W, D>(p, stream);                  \
     if (xfirst) return launch_cluster_impl<W, D, true, 1, true>(p, stream);              \
     if (push) {                                                                          \
         return early ? launch_cluster_impl<W, D, true, 1>(p, stream)                     \
@@ -1914,6 +2241,7 @@ inline cudaError_t launch_oneshot_ar_mhc_cluster(
     if (world_size == 8) {  // TP8: early PDL required
 #define CL8_D(D)                                                                 \
         if (!early) return cudaErrorInvalidValue;                                \
+        if (par_tail) return launch_cluster_parallel_tail<8, D>(p, stream);      \
         if (xfirst) return launch_cluster_impl<8, D, true, 1, true>(p, stream);  \
         if (push) return launch_cluster_impl<8, D, true, 1>(p, stream);          \
         return launch_cluster_impl<8, D, true>(p, stream);
@@ -1934,6 +2262,9 @@ inline cudaError_t set_cluster_attr_wd() {
     if ((e = set_cluster_attr<W, D, true>()) != cudaSuccess) return e;
     if ((e = set_cluster_attr<W, D, false, 1>()) != cudaSuccess) return e;
     if ((e = set_cluster_attr<W, D, true, 1>()) != cudaSuccess) return e;
+    if constexpr (W != 2) {
+        if ((e = set_cluster_attr<W, D, true, 1, true, true>()) != cudaSuccess) return e;
+    }
     return set_cluster_attr<W, D, true, 1, true>();
 }
 
@@ -1942,6 +2273,7 @@ inline cudaError_t set_cluster_attr_w8() {
     cudaError_t e;
     if ((e = set_cluster_attr<8, D, true>()) != cudaSuccess) return e;
     if ((e = set_cluster_attr<8, D, true, 1>()) != cudaSuccess) return e;
+    if ((e = set_cluster_attr<8, D, true, 1, true, true>()) != cudaSuccess) return e;
     return set_cluster_attr<8, D, true, 1, true>();
 }
 
@@ -2187,6 +2519,9 @@ __device__ __forceinline__ void cluster_ar_row(
             if (r != p.rank) rq[r] = ld_sys_u4(p.my_buf + slot_off + static_cast<int64_t>(r) * p.lane_stride_u4);
             else rq[r] = local_u4;
         }
+#ifdef ARMHC_PARALLEL_POLL
+        parallel_poll_wait<8>(rq, p.my_buf + slot_off, p.lane_stride_u4, 0xffu & ~(1u << p.rank), p.deadline_ns);
+#else
         {
             PollDeadline dl;
             bool pend = true;
@@ -2202,6 +2537,7 @@ __device__ __forceinline__ void cluster_ar_row(
                 if (pend && dl.expired(p.deadline_ns)) __trap();
             }
         }
+#endif
         #pragma unroll
         for (int r = 0; r < 8; ++r) acc_u4_fp32(acc_x, rq[r]);
     } else {

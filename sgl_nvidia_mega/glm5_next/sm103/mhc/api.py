@@ -58,6 +58,11 @@ def _deadline_ns(deadline_s: float) -> int:
 
 def _build_ext(name: str, source_file: str, arch_override: Optional[str] = None):
     flags = ["--use_fast_math"]
+    # SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_POLL=1 builds the cluster AR+mHC kernels with the parallel lane poll
+    # (every pending lane checked before the still-pending ones are reloaded; bit-identical outputs).
+    if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_POLL", "0") not in ("", "0") and "ar_mhc" in name:
+        flags.append("-DARMHC_PARALLEL_POLL")
+        name = name + "_ppoll"
     return load_sm103_cpp_extension(
         name=name,
         build_subdir=name,
