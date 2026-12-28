@@ -162,6 +162,13 @@ class OneshotArMhcRuntime:
         self._symm_keepalive = None
         self.tp8_mode = 0
         self.tp8_backend = ""
+        # TP8 cluster AR+mHC (the TP4 cluster/PUSH/XFIRST/deferred-Sinkhorn kernels at world size 8) on a
+        # second MNNVL fabric ring. SGLANG_NVIDIA_MEGA_ARMHC_TP8_CLUSTER=1 (needs ARMHC_CLUSTER=1 + EARLY_PDL=1);
+        # M above the co-resident 16-CTA cluster count keeps the stock oneshot_mnnvl_tp8 kernel.
+        self.tp8_cluster = False
+        self.ext_cl = None
+        self.row_steps_cl = None
+        self.ring_cl = 1
 
         if self.tp_size not in (2, 4, 8):
             raise ValueError(
@@ -195,6 +202,9 @@ class OneshotArMhcRuntime:
             )
             # Barrier after sentinel fill so no peer pushes before all 8 rings are armed.
             dist.barrier(group=tp_group.cpu_group)
+            if (os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_TP8_CLUSTER", "0") not in ("", "0")
+                    and os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER", "0") not in ("", "0")):
+                self._init_tp8_cluster(tp_group)
         else:
             self.ext = load_oneshot_ar_mhc_extension()
             local_handle = self.ext.alloc_ipc_ring_buf(
@@ -261,6 +271,33 @@ class OneshotArMhcRuntime:
                     self.deadline_ns * 1e-9,
                 )
 
+    def _init_tp8_cluster(self, tp_group) -> None:
+        ext = load_oneshot_ar_mhc_extension()
+        nbytes = int(ext.mnnvl8_ring_bytes(self.max_m))
+        backend, peer_ptrs, mcast_ptr, keepalive = _alloc_mnnvl_symmetric_buffer(nbytes, tp_group, self.device)
+        self._symm_keepalive_cl = keepalive
+        ext.init_mnnvl8_ring(self.ring_cl, self.tp_rank, self.max_m, peer_ptrs, int(mcast_ptr))
+        dist.barrier(group=tp_group.cpu_group)
+        cl = ext.set_ar_mhc_cluster_mode(-1, -1, -1, 8)
+        self.row_steps_cl = torch.zeros((self.max_m,), dtype=torch.int32, device=self.device)
+        self.ext_cl = ext
+        # The TP8 instantiations are built with the early PDL trigger only (SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL=1).
+        self.tp8_cluster = bool(cl[0]) and int(cl[3]) > 0 and bool(int(cl[1]) & 2)
+        if bool(cl[0]) and not self.tp8_cluster and self.tp_rank == 0:
+            logger.warning(
+                "oneshot_ar_mhc TP8 cluster path off (needs SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL=1 and a co-resident "
+                "16-CTA cluster): flags=%d max_active_clusters=%d; TP8 boundaries run the stock kernel", cl[1], cl[3],
+            )
+        if self.tp_rank == 0:
+            logger.info(
+                "oneshot_ar_mhc TP8 cluster path: on=%s backend=%s mode=%s enabled=%d flags=%d max_m=%d "
+                "max_active_clusters=%d",
+                self.tp8_cluster, backend, "MCAST" if mcast_ptr else "UNICAST", *cl,
+            )
+
+    def _cl8(self, m: int) -> bool:
+        return self.tp8_cluster and bool(self.ext_cl.ar_mhc_cluster_will_run(m, 8, self.use_pdl))
+
     def supports_m(self, m: int) -> bool:
         return 1 <= m <= self.max_m
 
@@ -294,23 +331,24 @@ class OneshotArMhcRuntime:
         if not self.is_raw_comb(t):
             return t
         out = torch.empty_like(t)
-        self.ext.finalize_raw_comb(t, out, float(self._hc_eps))
+        (self.ext_cl if self.is_tp8 else self.ext).finalize_raw_comb(t, out, float(self._hc_eps))
         return out
 
     def _set_comb_flags(self, m: int, prev_comb: torch.Tensor, hc_eps: float, raw_ok: bool):
         """Returns (prev_comb, out_raw) after arming the next launch's deferred-Sinkhorn flags."""
-        if self.is_tp8:
+        if self.is_tp8 and not self.tp8_cluster:
             return self.finalize_comb(prev_comb), False
+        ext = self.ext_cl if self.is_tp8 else self.ext
         self._hc_eps = hc_eps
         in_raw = self.is_raw_comb(prev_comb)
         cluster = (in_raw or self.defer_sinkhorn) and bool(
-            self.ext.ar_mhc_cluster_will_run(m, self.tp_size, self.use_pdl)
+            ext.ar_mhc_cluster_will_run(m, self.tp_size, self.use_pdl)
         )
         if in_raw and not cluster:
             prev_comb, in_raw = self.finalize_comb(prev_comb), False
         out_raw = bool(self.defer_sinkhorn and raw_ok and cluster)
         if in_raw or out_raw:
-            self.ext.set_ar_mhc_next_comb_flags((1 if in_raw else 0) | (2 if out_raw else 0))
+            ext.set_ar_mhc_next_comb_flags((1 if in_raw else 0) | (2 if out_raw else 0))
         return prev_comb, out_raw
 
     def _mark_raw(self, t: torch.Tensor) -> None:
@@ -349,7 +387,7 @@ class OneshotArMhcRuntime:
         residual_out, x_normed, next_post, next_comb = self._alloc_outputs(
             m, x_local.device
         )
-        if self.is_tp8:
+        if self.is_tp8 and not self._cl8(m):
             prev_comb = self.finalize_comb(prev_comb)
             self.ext.oneshot_tp8_ar_mhc_run(
                 self.ring_id,
@@ -379,8 +417,11 @@ class OneshotArMhcRuntime:
             )
         else:
             prev_comb, out_raw = self._set_comb_flags(m, prev_comb, hc_eps, next_comb_raw_ok)
-            self.ext.oneshot_ar_mhc_run(
-                self.ring_id,
+            ext, ring, row_steps = (
+                (self.ext_cl, self.ring_cl, self.row_steps_cl) if self.is_tp8 else (self.ext, self.ring_id, self.row_steps)
+            )
+            ext.oneshot_ar_mhc_run(
+                ring,
                 x_local.contiguous(),
                 res_in,
                 prev_post,
@@ -395,7 +436,7 @@ class OneshotArMhcRuntime:
                 next_comb,
                 self.part_ws,
                 self.tickets,
-                self.row_steps,
+                row_steps,
                 float(rms_eps),
                 float(hc_eps),
                 float(norm_eps),
@@ -440,7 +481,7 @@ class OneshotArMhcRuntime:
             if (shared_output is not None and shared_output.numel() > 0)
             else None
         )
-        if self.is_tp8:
+        if self.is_tp8 and not self._cl8(m):
             prev_comb = self.finalize_comb(prev_comb)
             self.ext.oneshot_tp8_deferred_moe_ar_mhc_run(
                 self.ring_id,
@@ -473,8 +514,11 @@ class OneshotArMhcRuntime:
             )
         else:
             prev_comb, out_raw = self._set_comb_flags(m, prev_comb, hc_eps, next_comb_raw_ok)
-            self.ext.oneshot_deferred_moe_ar_mhc_run(
-                self.ring_id,
+            ext, ring, row_steps = (
+                (self.ext_cl, self.ring_cl, self.row_steps_cl) if self.is_tp8 else (self.ext, self.ring_id, self.row_steps)
+            )
+            ext.oneshot_deferred_moe_ar_mhc_run(
+                ring,
                 routed_output.contiguous(),
                 expert_weights.contiguous(),
                 permuted_indices.contiguous(),
@@ -492,7 +536,7 @@ class OneshotArMhcRuntime:
                 next_comb,
                 self.part_ws,
                 self.tickets,
-                self.row_steps,
+                row_steps,
                 float(rms_eps),
                 float(hc_eps),
                 float(norm_eps),
@@ -536,7 +580,7 @@ class OneshotArMhcRuntime:
             if (shared_output is not None and shared_output.numel() > 0)
             else None
         )
-        if self.is_tp8:
+        if self.is_tp8 and not self._cl8(m):
             prev_comb = self.finalize_comb(prev_comb)
             self.ext.oneshot_tp8_deferred_fp32_ar_mhc_run(
                 self.ring_id,
@@ -567,8 +611,11 @@ class OneshotArMhcRuntime:
             )
         else:
             prev_comb, out_raw = self._set_comb_flags(m, prev_comb, hc_eps, next_comb_raw_ok)
-            self.ext.oneshot_deferred_fp32_ar_mhc_run(
-                self.ring_id,
+            ext, ring, row_steps = (
+                (self.ext_cl, self.ring_cl, self.row_steps_cl) if self.is_tp8 else (self.ext, self.ring_id, self.row_steps)
+            )
+            ext.oneshot_deferred_fp32_ar_mhc_run(
+                ring,
                 moe_fp32,
                 shared_arg,
                 res_in,
@@ -584,7 +631,7 @@ class OneshotArMhcRuntime:
                 next_comb,
                 self.part_ws,
                 self.tickets,
-                self.row_steps,
+                row_steps,
                 float(rms_eps),
                 float(hc_eps),
                 float(norm_eps),
