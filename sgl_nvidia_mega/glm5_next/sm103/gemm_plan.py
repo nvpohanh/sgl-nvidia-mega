@@ -195,12 +195,48 @@ TP4_PROVISIONAL: Tuple[Entry, ...] = (
 )
 
 
+# PROVISIONAL TP2 (one worker on 2 GPUs) entries for the per-rank shapes the calibrated plan lacks
+# at M <= 16. Same status as the TP4 block: placeholders by analogy, to be replaced with the
+# entries ``work/kbench2/bench_tp.py --tp 2`` prints. Off unless
+# SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP2_PROVISIONAL=1. TP2 shapes already covered by the plan:
+# kda_qkvbfg (12576, 4096), KDA o_proj / eh_proj (4096, 4096), shared gate_up (2048, 4096),
+# shared down (4096, 1024) == the TP8 KDA o_proj entry, lm_head (77440, 4096).
+TP2_PROVISIONAL_ENV = "SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP2_PROVISIONAL"
+TP2_PROVISIONAL: Tuple[Entry, ...] = (
+    # TP2 MLA q_b (16384/2 x 1536); today: SGLang heuristic / cuBLAS.
+    Entry(
+        "mla_q_b",
+        (8192, 1536),
+        (_tgv(1, 16, 12),),
+    ),
+    # Replicated indexer wq_b (4096 x 1536) at TP2 (shared with the TP4 MLA q_b shape).
+    Entry(
+        "indexer_wq_b",
+        (4096, 1536),
+        (_tgv(1, 16, 5),),
+    ),
+    # TP2 MLA o_proj (4096 x 16384/2): the calibrated (4096, 8192) entry only serves M 17-32
+    # (replicated TP8 eh_proj); add M <= 16 on the default TGV ladder and keep 17-32 as calibrated.
+    Entry(
+        "mla_o_proj",
+        (4096, 8192),
+        (_tgv(1, 16), _tgv(17, 32, 21)),
+    ),
+)
+
+
+def _env_on(name: str) -> bool:
+    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes")
+
+
 def _provisional_enabled() -> bool:
-    return os.environ.get(TP4_PROVISIONAL_ENV, "0").strip().lower() in ("1", "true", "yes")
+    return _env_on(TP4_PROVISIONAL_ENV)
 
 
 if _provisional_enabled():
     PLAN = PLAN + TP4_PROVISIONAL
+if _env_on(TP2_PROVISIONAL_ENV):
+    PLAN = PLAN + TP2_PROVISIONAL
 
 # Shape-indexed view for fast TGV dispatch overrides in SGLang BF16 GEMM paths.
 TGV_SHAPE_INDEX: Dict[Tuple[int, int], Tuple[Range, ...]] = {
