@@ -110,6 +110,11 @@ MOE_FP_ENV = "SGLANG_NVIDIA_MEGA_MOE_FAST_PACK"
 MOE_DEPTH_ENV = "SGLANG_NVIDIA_MEGA_MOE_RING_DEPTH"
 MOE_FP_MAX_M = 8  # engine_flash.FP_MAX_ROWS
 MOE_XPRE_ENV = "SGLANG_NVIDIA_MEGA_MOE_QUANT_BEFORE_WAIT"
+# Engine epilogue options (default off; FP32 sums in the engine's own atomic-order class):
+# - SMEM_EXPERT_SCALES: per-unit g1 / gs2 / g2 read from a per-CTA SMEM table filled once after pack.
+# - SKIP_EXIT_CLUSTER_BARRIER: no trailing cluster barrier before the engine exits.
+MOE_SMEM_SCALES_ENV = "SGLANG_NVIDIA_MEGA_MOE_SMEM_EXPERT_SCALES"
+MOE_SKIP_EXIT_BARRIER_ENV = "SGLANG_NVIDIA_MEGA_MOE_SKIP_EXIT_CLUSTER_BARRIER"
 
 
 def _env_choice(name: str, allowed: Tuple[int, ...]) -> int:
@@ -227,6 +232,8 @@ class MegaMoeFlashRuntime:
         self.fast_pack = _env_flag(MOE_FP_ENV)
         self.depth = _env_choice(MOE_DEPTH_ENV, (0, 2, 3))
         self.xpre = _env_flag(MOE_XPRE_ENV) and self.fuse_quant and self.fast_pack
+        self.smem_expert_scales = _env_flag(MOE_SMEM_SCALES_ENV)
+        self.skip_exit_cluster_barrier = _env_flag(MOE_SKIP_EXIT_BARRIER_ENV)
         dev_idx = (
             device.index if device.index is not None else torch.cuda.current_device()
         )
@@ -328,6 +335,8 @@ class MegaMoeFlashRuntime:
             bool(fast_pack),
             int(self.depth),
             bool(xpre),
+            bool(self.smem_expert_scales),
+            bool(self.skip_exit_cluster_barrier),
         )
         fn = self._engine_cache.get(key)
         if fn is None:
@@ -355,6 +364,8 @@ class MegaMoeFlashRuntime:
                     fast_pack=key[7],
                     depth=key[8],
                     xpre=key[9],
+                    smem_expert_scales=key[10],
+                    skip_exit_cluster_barrier=key[11],
                 ),
                 z,
                 z,
