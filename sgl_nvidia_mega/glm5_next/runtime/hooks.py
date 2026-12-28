@@ -115,6 +115,7 @@ SGLANG_READS = {
         "router_logits",
         "format",
     ),
+    "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/model_executor/forward_batch_info.py": (
         "forward_mode",
         "ragged_verify_layout",

@@ -38,6 +38,11 @@ from typing import Optional
 
 import torch
 
+# What this module reads from SGLang, checked by test/unit/test_contract.py.
+SGLANG_READS = {
+    "srt/runtime_context.py": ("get_spec",),
+}
+
 logger = logging.getLogger(__name__)
 
 KDA_PERSIST_ENV = "SGLANG_NVIDIA_MEGA_KDA_PERSIST"
