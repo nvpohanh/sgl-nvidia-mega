@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import logging
+import os
 from typing import Any, Optional
 
 import torch
@@ -196,7 +197,7 @@ _MHC_LAYER_STATES: dict[int, Any] = {}
 _KDA_ROUTERS: dict[int, Any] = {}
 _KDA_CLUSTER_INPUTS: dict[int, tuple[Any, torch.Tensor, torch.Tensor]] = {}
 _KDA_CLUSTER_CONSUMED: set[int] = set()
-# H33: persistent KDA half-layer kernels (SGLANG_NVIDIA_MEGA_KDA_PERSIST=1), id(linear-attn module) -> KdaPersistLayer
+# Persistent KDA half-layer kernels (SGLANG_NVIDIA_MEGA_KDA_PERSIST=1), id(linear-attn module) -> KdaPersistLayer
 _KDA_PERSIST: dict[int, Any] = {}
 _DRAFT_ROWSELECT_BOUNDARIES: set[int] = set()
 _GEMM_PLAN: Optional[Any] = None
@@ -907,16 +908,15 @@ def _around_glm5_next_linear_attn_forward(
     )
 
 
-_KDA_PERSIST_KEEP_PF = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_KEEP_PF", "0").strip() not in ("", "0")
-# SGLANG_NVIDIA_MEGA_KDA_PERSIST_CHECK=N: eager calls only, the first N per layer also run the separate-kernel
+# Test hook SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_CHECK=N: eager calls only, the first N per layer also run the separate-kernel
 # path on the same inputs and log the differences (Y, ring rows, conv window); the served result is the persistent one.
-_KDA_PERSIST_CHECK = int(os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_CHECK", "0").strip() or 0)
+_KDA_PERSIST_CHECK = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_CHECK", "0").strip() or 0)
 _KDA_PERSIST_CHECKED: dict[int, int] = {}
 
 
 def _kda_persist_takes(linear_attn_module: Any, num_rows: int) -> bool:
     """Whether the persistent KDA kernel will serve this layer's verify (batch 1, 5 or 6 rows)."""
-    if _KDA_PERSIST_KEEP_PF or linear_attn_module is None or not _KDA_PERSIST:
+    if linear_attn_module is None or not _KDA_PERSIST:
         return False
     return id(linear_attn_module) in _KDA_PERSIST and num_rows in (5, 6)
 
@@ -1002,11 +1002,11 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
     return cp_sequence_to_interleave_order(y, forward_batch, gathered_rows)
 
 
-# SGLANG_NVIDIA_MEGA_KDA_PERSIST_GCHECK=1 (check arm only, slower): every verify call, eager or inside the CUDA
+# Test hook SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_GRAPH_CHECK=1 (slower): every verify call, eager or inside the CUDA
 # graph, also runs the separate-kernel path on the same inputs (rings and conv window restored in between) and
 # accumulates on the device, per layer: [calls, sum y_rel, max y_rel, max rawv_rel, max rawk_rel, max g_rel,
 # max beta_rel, max cwin_rel, nan count]. The served result is the persistent one; eager forwards log the table.
-_KDA_PERSIST_GCHECK = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_GCHECK", "0").strip() not in ("", "0")
+_KDA_PERSIST_GCHECK = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_GRAPH_CHECK", "0").strip() not in ("", "0")
 _KDA_GCHECK_STATS: dict[int, Any] = {}
 _KDA_GCHECK_LAST = [0.0]
 _KDA_GCHECK_THREAD: list = []
@@ -1056,11 +1056,11 @@ def _kda_persist_gcheck(module: Any, kp: Any, x: torch.Tensor, ops: dict, forwar
     return y
 
 
-# H90: SGLANG_NVIDIA_MEGA_KDA_PERSIST_BCHECK=<defs> (exactness arm only, slower): every verify call, eager or inside
+# Test hook SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_BITWISE_CHECK=<options> (exactness arm only, slower): every verify call, eager or inside
 # the CUDA graph, first runs a second persistent build with <defs> (e.g. the served S4) on the same live inputs,
 # restores the rings and the conv window, then runs the served build, and counts on the device, per layer:
 # [calls, calls with any bitwise difference, differing elements] over Y, the 4 ring rows and the conv window.
-_KDA_PERSIST_BCHECK = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_BCHECK", "").strip()
+_KDA_PERSIST_BCHECK = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_BITWISE_CHECK", "").strip()
 _KDA_BCHECK_REF: dict[int, Any] = {}
 _KDA_BCHECK_STATS: dict[int, Any] = {}
 
@@ -1108,7 +1108,7 @@ def _kda_bcheck_report() -> None:
     n = tab[:, 0]
     if float(n.sum()) == 0:
         return
-    logger.info("NVIDIA megakernel: kda_persist bcheck (H90, vs %s) %d layers calls %d..%d | calls with a bitwise "
+    logger.info("NVIDIA megakernel: kda_persist bitwise check (vs %s) %d layers calls %d..%d | calls with a bitwise "
                 "difference %d | differing elements %d", _KDA_PERSIST_BCHECK, tab.shape[0], int(n.min()), int(n.max()),
                 int(tab[:, 1].sum()), int(tab[:, 2].sum()))
 

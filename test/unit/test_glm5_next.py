@@ -472,6 +472,29 @@ def test_kda_tuned_verify_schedules_are_opt_in(monkeypatch, level):
         kda_verify._sched_overrides.cache_clear()
 
 
+def test_kda_persist_is_opt_in_and_build_options_are_checked(monkeypatch):
+    from sgl_nvidia_mega.glm5_next.sm103.kda import persist as kda_persist
+
+    monkeypatch.delenv(kda_persist.KDA_PERSIST_ENV, raising=False)
+    monkeypatch.delenv(kda_persist.KDA_PERSIST_OPTIONS_ENV, raising=False)
+    assert kda_persist.persist_level() == 0
+    monkeypatch.setenv(kda_persist.KDA_PERSIST_ENV, "1")
+    assert kda_persist.persist_level() == 1
+    # measured defaults per local head count, overridable as a comma list
+    assert kda_persist.default_defs(16) == ("S4",)
+    assert kda_persist.default_defs(32) == ("ASYNCEPI", "C32", "S5")
+    monkeypatch.setenv(kda_persist.KDA_PERSIST_OPTIONS_ENV, "S4,PB,GOFF,EXITF2")
+    assert kda_persist.default_defs(8) == ("S4", "PB", "GOFF", "EXITF2")
+    assert kda_persist._split_defs(("S4", "PB", "GOFF")) == (4, ("PB", "GOFF"))
+    kda_persist.check_build_options(8, ("PB", "GOFF", "EXITF2"))
+    with pytest.raises(ValueError):
+        kda_persist.check_build_options(16, ("PAIR",))  # PAIR needs PB and GOFF
+    with pytest.raises(ValueError):
+        kda_persist.check_build_options(16, ("LON", "DYNT"))
+    assert kda_persist.ncore_of(("PAIR",), 16) == 32
+    assert kda_persist.ncore_of((), 8) == 8
+
+
 def test_moe_and_mhc_constants_match_glm5_next():
     assert moe_constants.NUM_EXPERTS == 288
     assert moe_constants.HIDDEN == 4096

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Persistent KDA half-layer kernel for the GLM-5.3-Flash ReplaySSM verify at batch 1 (H33, opt-in).
+"""Persistent KDA half-layer kernel for the GLM-5.3-Flash ReplaySSM verify at batch 1 (opt-in).
 
 One launch replaces the served verify chain of a KDA layer
-    fused_qkvbfg_a_proj GEMM -> KdaClusterSplit (LMK2: f_b, conv, recurrence, rings, g_b, gated norm) -> o_proj GEMM
+    fused_qkvbfg_a_proj GEMM -> KdaClusterSplit (with the folded gate projection: f_b, conv, recurrence, rings, g_b, gated norm) -> o_proj GEMM
 for B_req = 1 and T = draft tokens in {5, 6}, local heads 16 (TP4) or 32 (TP2):
 
     y[T, 4096] = o_proj( gated_norm( KDA_verify( conv( qkvbfg(x) ) ) ) )
@@ -41,6 +41,9 @@ import torch
 logger = logging.getLogger(__name__)
 
 KDA_PERSIST_ENV = "SGLANG_NVIDIA_MEGA_KDA_PERSIST"
+# Comma-separated build options overriding default_defs(heads): S<n> (TMA ring stages) and the bit-exact
+# variants PB, GOFF, LON, PAIR, DYNT, ASYNCEPI, C32, NOTICKET, EXITF, EXITF2 (see check_build_options).
+KDA_PERSIST_OPTIONS_ENV = "SGLANG_NVIDIA_MEGA_KDA_PERSIST_OPTIONS"
 
 DK, DV, HID = 128, 128, 4096
 KC = 1024
@@ -64,11 +67,11 @@ typedef unsigned short u16;
 #define TT 6
 #endif
 #ifdef PAIR
-#define NCORE (2 * NH)      /* H90: a 2-CTA cluster per head (V rows, AB entries and norm tokens split) */
+#define NCORE (2 * NH)      /* PAIR: a 2-CTA cluster per head (V rows, AB entries and norm tokens split) */
 #elif defined(C32)
 #define NCORE 32
 #elif NH == 8
-#define NCORE 8            /* H80: TP8, one head per core CTA */
+#define NCORE 8            /* TP8, one head per core CTA */
 #else
 #define NCORE 16
 #endif
@@ -90,7 +93,7 @@ typedef unsigned short u16;
 #define NKC (HID / KC)
 #define NKO (DD / KC)
 #if NQKV % 16
-/* H80 (NH = 8): NQKV = 3336 is not a multiple of 16: the last tile is half rows past the weight (clamped loads,
+/* NH = 8 (TP8): NQKV = 3336 is not a multiple of 16: the last tile is half rows past the weight (clamped loads,
    no epilogue); beta / f_a / g_a share tiles (the epilogue is per row). */
 #define NTILE ((NQKV + 15) / 16)
 #define ROW_OK(r) ((r) < NQKV)
@@ -129,7 +132,7 @@ static __device__ __forceinline__ void st_release(int* p, int v) {
 static __device__ __forceinline__ void spin_ge(const int* p, int target) {
   while (ld_acquire(p) < target) { __nanosleep(32); }
 }
-// H90 tear fix: ptxas narrows a v4 tagged load to scalar loads when lanes are dead (e.g. T=5 drops .x/.z),
+// Tear fix: ptxas narrows a v4 tagged load to scalar loads when lanes are dead (e.g. T=5 drops .x/.z),
 // so the tag no longer guards the data. Fold every lane into the tag test through a runtime zero ptxas cannot
 // fold (dynamic smem < 2 GB), which keeps the load one 16-B LDG.128; values are unchanged.
 static __device__ __forceinline__ u32 rt_zero() { u32 v; asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(v)); return v >> 31; }
@@ -179,7 +182,7 @@ static __device__ __forceinline__ void ffma2(float& d0, float& d1, float a0, flo
   asm("{ .reg .b64 ra, rb, rd; mov.b64 ra, {%2, %3}; mov.b64 rb, {%4, %5}; mov.b64 rd, {%0, %1}; fma.rn.f32x2 rd, ra, rb, rd; mov.b64 {%0, %1}, rd; }"
       : "+f"(d0), "+f"(d1) : "f"(a0), "f"(a1), "f"(b0), "f"(b1));
 }
-// ---- H90 helpers ----
+// ---- PB / GOFF / LON / PAIR helpers ----
 static __device__ __forceinline__ float4 ldr4(const float* p) {
   float4 v;
   asm volatile("ld.relaxed.gpu.global.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p) : "memory");
@@ -222,13 +225,6 @@ static __device__ __forceinline__ void wait_cl(u32 bar) {
 #define PIDX(e, t) (((((e) >> 2) * 2 + ((e) & 1)) * 6 + (t)) * 2 + (((e) >> 1) & 1))
 #endif
 
-#ifdef PROF
-#define TSW(k) do { u64 _t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t)); ts[(u64)bid * 16 + (k)] = _t; } while (0)
-#define TS(k) do { if (threadIdx.x == 0) { u64 _t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(_t)); ts[(u64)bid * 16 + (k)] = _t; } } while (0)
-#else
-#define TS(k) do {} while (0)
-#define TSW(k) do {} while (0)
-#endif
 
 // order index -> 16-row tile id: f_a, g_a, then k,q per head, then beta, then v chunk-major
 #define T_FA (ROW_FA / 16)
@@ -237,7 +233,7 @@ static __device__ __forceinline__ void wait_cl(u32 bar) {
 #define NBT (NH / 16)
 static __device__ __forceinline__ int tile_of(int o) {
 #if NH % 16
-  /* H80: beta + f_a + g_a rows [3*DD, NQKV) first (they share tiles), then k,q per head, then v chunk-major */
+  /* NH = 8: beta + f_a + g_a rows [3*DD, NQKV) first (they share tiles), then k,q per head, then v chunk-major */
   if (o < NTILE - T_BETA) return T_BETA + o;
   o -= NTILE - T_BETA;
   if (o < NH * 16) { int h = o >> 4, r = o & 15; return r < 8 ? (DD / 16) + h * 8 + r : h * 8 + (r - 8); }
@@ -283,7 +279,6 @@ struct Args {
   u16* Y;              // [TT, HID] bf16 out
   int* ctl;            // [0] gen, [1] done, [32] heads done
   int NS;
-  u64* ts;
 };
 
 extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
@@ -292,7 +287,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
   const int NS = a.NS;
   int* ctl = a.ctl;
 #ifdef PAIR
-  // H90: launched in clusters of 2. One ticket per cluster (ctl[4], modulo the cluster count): the first NH
+  // PAIR: launched in clusters of 2. One ticket per cluster (ctl[4], modulo the cluster count): the first NH
   // clusters to arrive become the core pairs of heads 0..NH-1, the rest stream (stream bid = 2*(c-NH) + rank).
   // s_mb: [0] AB entries from the partner, [1] O rows for this CTA's norm tokens from the partner.
   __shared__ int s_ticket;
@@ -320,7 +315,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #ifdef DYNT
 #error "EXITF drops the exit-time reset of the DYNT claim counter ctl[3]"
 #endif
-  // H129 EXITF: thread 0 reads the generation, then takes its ticket with an acq_rel RMW (the read is ordered before
+  // EXITF: thread 0 reads the generation, then takes its ticket with an acq_rel RMW (the read is ordered before
   // it). The CTA that takes the last ticket (gridDim.x - 1) therefore knows that every CTA of this launch has read the
   // generation, and bumps it right away; nothing else in the launch reads ctl[0] again. This replaces the exit-time
   // fence + exit counter + reset + release chain on the last CTA (~1-2 us of serialized L2 round trips at the grid
@@ -330,7 +325,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
   if (tid == 0) {
     unsigned t;
 #ifdef EXITF2
-    // H129 EXITF2: an acquire load orders the ticket RMW after the generation read without the acq_rel RMW's fence
+    // EXITF2: an acquire load orders the ticket RMW after the generation read without the acq_rel RMW's fence
     // (EXITF's acq_rel cost every CTA ~0.3-0.7 us at entry, on the late CTAs' critical path)
     int g0;
     asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(g0) : "l"(ctl) : "memory");
@@ -352,15 +347,12 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
   const int bid = blockIdx.x;
 #endif
   float* P = a.P;
-  u64* ts = a.ts;
 #if defined(EXITF) && !defined(PAIR) && !defined(NOTICKET)
   const int gen = s_gen;
 #else
   const int gen = *(volatile int*)ctl;
 #endif
   const int g = lane >> 2, q = lane & 3;
-  (void)ts;
-  TS(0);
 
   if (bid < NS) {
     // ======================= stream CTA =======================
@@ -559,11 +551,8 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
           EPI_ROW(t * 16 + lane, sp, cw, chs);
         }
         __syncwarp();
-        if (lane == 0 && jt == 0) TSW(2);
 #ifdef DYNT
-        if (lane == 0) TSW(3);
 #else
-        if (lane == 0 && jt == ntl - 1) TSW(3);
 #endif
       }
 #endif
@@ -571,7 +560,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     }
     asm volatile("griddepcontrol.wait;" ::: "memory");
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-    TS(1);
 #ifndef ASYNCEPI
     READ_ROWS();
     const bool padded = slot < 0 || srow < 0 || rrow < 0;
@@ -614,19 +602,17 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #endif
         }
 #endif
-        if (j == 0) TS(9);
 #define MMA_KC(KK) _Pragma("unroll") for (int s = 0; s < 8; ++s) { u32 a0, a1, a2, a3; LDM4(a0, a1, a2, a3, abase + 32 * s); \
           MMA(c, a0, a1, a2, a3, b0[KK][s], b1[KK][s]); }
         if (jt == 0) {
-          switch (kc) { case 0: XLOAD(0); if (j == 0) TS(8); MMA_KC(0) break; case 1: XLOAD(1); if (j == 1) TS(10); MMA_KC(1) break;
-                        case 2: XLOAD(2); MMA_KC(2) break; default: XLOAD(3); if (j == 3) TS(11); MMA_KC(3) break; }
+          switch (kc) { case 0: XLOAD(0); MMA_KC(0) break; case 1: XLOAD(1); MMA_KC(1) break;
+                        case 2: XLOAD(2); MMA_KC(2) break; default: XLOAD(3); MMA_KC(3) break; }
         } else {
           switch (kc) { case 0: MMA_KC(0) break; case 1: MMA_KC(1) break; case 2: MMA_KC(2) break; default: MMA_KC(3) break; }
         }
         __syncwarp();
         if (lane == 0) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(smem_u32(empty + b)) : "memory");
         if (kc == NKC - 1) {
-          if (jt == 0) TS(12);
 #ifdef ASYNCEPI
           if (jt >= 2) { if (jt & 1) asm volatile("bar.sync 6, 288;" ::: "memory"); else asm volatile("bar.sync 4, 288;" ::: "memory"); }
           {
@@ -658,15 +644,11 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
               const float* sp = ps + tid * 8;
               EPI_ROW(t * 16 + tid, sp, cw, chs);
             }
-            if (jt == 0) TS(13);
           }
 #ifndef DYNT
           if (jt + 1 < ntl && tid < 16) EPI_CONST(tile_of(bid + (jt + 1) * NS), cw, chs);
-          if (jt == ntl - 1) TS(3);
 #else
-          TS(3);
 #endif
-          if (jt == 0) TS(2);
 #endif
         }
       } else {
@@ -675,7 +657,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         if (jo == 0) {
 #define ORS (DD + 8)
 #ifdef LON
-          // H90: each warp polls its own heads' On rows (Lamport sentinel, buffer gen % 3) straight into registers:
+          // LON: each warp polls its own heads' On rows (Lamport sentinel, buffer gen % 3) straight into registers:
           // no heads-done flag, no TMA round trip, and a warp starts as soon as its heads are normed.
           {
             const u16* onb = a.On + (u64)(gen % 3) * 6 * DD;
@@ -703,7 +685,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
                 }
             }
             __syncwarp();
-            TS(5);
           }
 #else
           if (tid == 0) {
@@ -717,7 +698,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
                            :: "r"(smem_u32(xs + r * ORS)), "l"((u64)(a.On + (u64)r * DD)), "r"((u32)(DD * 2)), "r"(ob) : "memory");
           }
           wait_parity(smem_u32(obar), 0u);
-          TS(5);
 #pragma unroll
           for (int k2 = 0; k2 < NKO; ++k2)
 #pragma unroll
@@ -761,7 +741,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         }
       }
     }
-    TS(7);
   } else if (warp < 8 && CORE_H0(bid) < NH) {
     // ======================= core CTA: heads h0 .. h0+HPC-1 (PAIR: half of head h0) =======================
     const int h0 = CORE_H0(bid);
@@ -804,14 +783,12 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     }
 #pragma unroll
     for (int e = 0; e < 4; ++e) nw[e] = __ldg(a.normw + lane + 32 * e);
-    TS(1);
     asm volatile("griddepcontrol.wait;" ::: "memory");
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-    TS(2);
     const int slot = __ldcg(a.slots), srow = __ldcg(a.srows), rrow = __ldcg(a.rrows);
     const bool padded = slot < 0 || srow < 0 || rrow < 0;
 #ifdef PAIR
-    // ---------------- H90 pair: this CTA = rank cr of head h0 ----------------
+    // ---------------- PAIR: this CTA = rank cr of head h0 ----------------
     const int cr = (bid - NS) & 1;
     const int tk0 = cr * 3, ntk = cr == 0 ? (TT < 3 ? TT : 3) : TT - 3;   // this CTA's norm tokens
     const u32 peer = (u32)(cr ^ 1);
@@ -841,7 +818,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #pragma unroll
       for (int i = 0; i < 16; ++i) { const float4 v = __ldcg(sp + 2 * i + half); S[2 * i] = comp ? v.y : v.x; S[2 * i + 1] = comp ? v.w : v.z; }
     }
-    TS(3);
     {
       const float* pp[3]; float4 r[3];
 #pragma unroll
@@ -851,7 +827,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       for (int i = 0; i < 3; ++i) { const int idx = tid + 256 * i; if (idx < TT * 128) s_fa[idx] = comp3(r[i], (idx >> 7) % 3); }
     }
     SYNC();
-    TS(4);
     {
       float cf[4] = {0.f, 0.f, 0.f, 0.f};
       const u32 fb = smem_u32(s_wfb + (warp * 16 + (lane & 15)) * WRS + (lane >> 4) * 8);
@@ -874,8 +849,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         }
       }
     }
-    TS(5);
-    TS(6);
     {
       const int cc = tid & 127, isk = tid >> 7;
       const int ch = (isk ? DD : 0) + h0 * 128 + cc;
@@ -900,7 +873,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       for (int e = 0; e < 4; ++e) v[lane + 32 * e] *= inv;
     }
     SYNC();
-    TS(7);
     {
       // chunked form: per channel e: Dc_t k_t, Dc_t q_t (permuted, part 0) and this CTA's AB entries (half sp each)
       const int e = tid & 127, sp = tid >> 7;
@@ -935,7 +907,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       }
     }
     SYNC();
-    TS(13);
     if (tid < cntA) {
       const int i = cr * NABH + tid;
       const float v = (S_RED(0)[i] + S_RED(0)[36 + i]) + (S_RED(0)[72 + i] + S_RED(0)[108 + i]);
@@ -948,7 +919,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       S_AB(0)[slot_] = v;
       st_async_f32(mapa_u32(smem_u32(S_AB(0) + slot_), peer), v, mapa_u32(smem_u32(s_mb), peer));
     }
-    TS(14);
     // U_t, O_t: this thread's accumulator chain (comp) over its K half, then comp and half partners (same order)
     float U[TT], O[TT];
     {
@@ -975,10 +945,8 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         U[t] = u + __shfl_xor_sync(0xffffffffu, u, 2); O[t] = o + __shfl_xor_sync(0xffffffffu, o, 2);
       }
     }
-    TS(11);
     SYNC();
     wait_cl(smem_u32(s_mb));
-    TS(8);
     {
       const int ch = 2 * DD + h0 * 128 + j;
       const float* pp[4] = {P + (u64)ch * 8, P + (u64)ch * 8 + 4, P + (u64)(ROW_BETA + h0) * 8, P + (u64)(ROW_BETA + h0) * 8 + 4};
@@ -1010,7 +978,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     SYNC();
 #endif
     wait_cl(smem_u32(s_mb + 1));
-    TS(9);
     for (int task = warp; task < ntk; task += 8) {
       const int t = tk0 + task;
       float ss = 0.f;
@@ -1025,14 +992,12 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         onb[(u64)t * DD + h0 * 128 + cc] = f2bf(S_O(0)[t * 128 + cc] * inv * nw[e] * S_OG(0)[t * 128 + cc]);
       }
     }
-    TS(15);
 #ifdef LON
     for (int i = tid; i < 3 * 128; i += 256) onc[(u64)(tk0 + i / 128) * DD + h0 * 128 + (i % 128)] = (u16)ON_SENT;
 #else
     SYNC();
     if (tid == 0) red_release_add(ctl + 32, 1);
 #endif
-    TS(10);
     }
 #else
     // ---------------- one CTA per HPC heads ----------------
@@ -1058,7 +1023,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #pragma unroll
       for (int i = 0; i < 16; ++i) { float4 v = __ldcg(sp + 2 * i + half); S[hh][4*i] = v.x; S[hh][4*i+1] = v.y; S[hh][4*i+2] = v.z; S[hh][4*i+3] = v.w; }
     }
-    TS(3);
 #ifdef PB
     {
 #ifdef GOFF
@@ -1100,7 +1064,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     }
 #endif
     SYNC();
-    TS(4);
     // forget gate on tensor cores: warp w -> channels 16w..16w+15 of each head, tokens as N
 #pragma unroll
     for (int hh = 0; hh < HPC; ++hh) {
@@ -1145,8 +1108,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       }
     }
 #endif
-    TS(5);
-    TS(6);
 #pragma unroll
     for (int hh = 0; hh < HPC; ++hh) {   // q (tid < 128) / k (tid >= 128) channel, post conv+SiLU from the stream epilogue
       const int cc = tid & 127, isk = tid >> 7;
@@ -1177,7 +1138,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       for (int e = 0; e < 4; ++e) v[lane + 32 * e] *= inv;
     }
     SYNC();
-    TS(7);
     // chunked form, before v: per channel Dc_t k_t, Dc_t q_t, k_s R_s(T-1), Dc_(T-1) and the A/B partials
     {
       const int e = tid & 127, part = tid >> 7;
@@ -1227,7 +1187,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       }
     }
     SYNC();
-    TS(13);
     if (tid < NAB * HPC) {
       const int hh = tid / NAB, i = tid % NAB;
       const float v = (S_RED(hh)[i] + S_RED(hh)[36 + i]) + (S_RED(hh)[72 + i] + S_RED(hh)[108 + i]);
@@ -1239,7 +1198,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         }
       S_AB(hh)[slot_] = v;
     }
-    TS(14);
     // U_t, O_t per V row (state rows in registers)
     float U[HPC][TT], O[HPC][TT];
 #pragma unroll
@@ -1249,19 +1207,8 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       float U2[TT][2], O2[TT][2];
 #pragma unroll
       for (int t = 0; t < TT; ++t) { U2[t][0] = U2[t][1] = O2[t][0] = O2[t][1] = 0.f; }
-      // H129 timing probes only (wrong numerics): H129UO4 = a quarter of the U/O work (the per-CTA share of a 4-CTA
-      // V-column split), H129UOZ = no U/O work (its upper bound)
-#if defined(H129UOZ)
-#define H129_UOI 0
-#elif defined(H129UO4)
-#define H129_UOI 4
-#elif defined(H129UO2)
-#define H129_UOI 8
-#else
-#define H129_UOI 16
-#endif
 #pragma unroll
-      for (int i = 0; i < H129_UOI; ++i) {
+      for (int i = 0; i < 16; ++i) {
         const int e4 = 2 * i + half;
 #pragma unroll
         for (int t = 0; t < TT; ++t) {
@@ -1275,13 +1222,11 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #pragma unroll
       for (int t = 0; t < TT; ++t) { U[hh][t] += __shfl_xor_sync(0xffffffffu, U[hh][t], 1); O[hh][t] += __shfl_xor_sync(0xffffffffu, O[hh][t], 1); }
     }
-    TS(11);
 #ifdef PB
-    SYNC();   // H90: S_AB is written by warps 0-1 above and read by every warp below
+    SYNC();   // PB: S_AB is written by warps 0-1 above and read by every warp below
 #else
     __syncwarp();
 #endif
-    TS(8);
     float dl[HPC][TT];
 #pragma unroll
     for (int hh = 0; hh < HPC; ++hh) {
@@ -1316,7 +1261,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #else
     SYNC();
 #endif
-    TS(9);
     // gated RMSNorm per (head, token); write On; release the head flags
     for (int task = warp; task < TT * HPC; task += 8) {
       const int hh = task / TT, t = task % TT;
@@ -1332,20 +1276,18 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         onb[(u64)t * DD + (h0 + hh) * 128 + cc] = f2bf(S_O(hh)[t * 128 + cc] * inv * nw[e] * S_OG(hh)[t * 128 + cc]);
       }
     }
-    TS(15);
 #ifdef LON
     for (int i = tid; i < 6 * HPC * 128; i += 256) onc[(u64)(i / (HPC * 128)) * DD + h0 * 128 + i % (HPC * 128)] = (u16)ON_SENT;
 #else
     SYNC();
     if (tid == 0) red_release_add(ctl + 32, HPC);
 #endif
-    TS(10);
     }
 #endif
   }
 #ifdef GOFF
   else if (warp < 10 && bid >= NS && CORE_H0(bid) < NH) {
-    // ======================= H90 GOFF: warps 8-9 of a core CTA compute the output gate off the critical path ====
+    // ======================= GOFF: warps 8-9 of a core CTA compute the output gate off the critical path ====
     const int h0 = CORE_H0(bid), wl = warp - 8, tl = tid - 256;
     float* s_ga = (float*)smem + 6 * 128;
     float* hb = s_ga + 6 * 128;
@@ -1423,8 +1365,8 @@ def core_smem(heads: int, ncore: int) -> int:
 
 
 def default_defs(heads: int) -> tuple:
-    """Measured best per TP (kbench10v11b/v14): TP4 LAMP 4 stages / 16 core CTAs; TP2 ASYNCEPI, 32 core CTAs, 5 stages."""
-    env = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_DEFS")
+    """Measured best per TP on GB300: TP4 LAMP 4 stages / 16 core CTAs; TP2 ASYNCEPI, 32 core CTAs, 5 stages."""
+    env = os.environ.get(KDA_PERSIST_OPTIONS_ENV)
     if env is not None:
         return tuple(d for d in env.split(",") if d.strip())
     return ("ASYNCEPI", "C32", "S5") if heads == 32 else ("S4",)
@@ -1447,19 +1389,19 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
     stages, flags = _split_defs(defs)
     if "C32" in flags and heads % 32 != 0:
         raise ValueError("C32 needs 32 local heads")
-    check_h90_flags(heads, flags)
+    check_build_options(heads, flags)
     smem = max(stream_smem(stages, tokens), core_smem(heads, ncore_of(flags, heads)))
     if smem > 227 * 1024:
         raise ValueError(f"smem {smem}")
     major, minor = torch.cuda.get_device_capability(device_index)
     tag = "".join("_" + d.lower() for d in flags)
     opts = ("-std=c++17", f"-DSTAGES={stages}", f"-DNH={heads}", f"-DTT={tokens}") + tuple(f"-D{d}" for d in flags)
-    cubin = jit.compile_source(SOURCE, f"h33_kda_persist_h{heads}_t{tokens}_s{stages}{tag}", f"sm_{major}{minor}a", opts)
+    cubin = jit.compile_source(SOURCE, f"glm5_next_kda_persist_h{heads}_t{tokens}_s{stages}{tag}", f"sm_{major}{minor}a", opts)
     return jit.load(cubin, "kda_persist", (THREADS, 1, 1), smem)
 
 
-def check_h90_flags(heads: int, flags) -> None:
-    """H90 options: PB (batched tagged polls, static AB indexing, S_AB barrier), GOFF (output gate on warps 8-9),
+def check_build_options(heads: int, flags) -> None:
+    """Bit-exact build options: PB (batched tagged polls, static AB indexing, S_AB barrier), GOFF (output gate on warps 8-9),
     LON (Lamport On, per-warp o_proj start), PAIR (2-CTA cluster per head; needs PB and GOFF). All bit-exact."""
     f = set(flags)
     if "LON" in f and f & {"ASYNCEPI", "DYNT"}:
@@ -1512,7 +1454,7 @@ class _ArgStruct(ctypes.Structure):
         ("ringb", ctypes.c_void_p), ("rb_row", ctypes.c_int64), ("rb_h", ctypes.c_int64), ("rb_t", ctypes.c_int64),
         ("lower_bound", ctypes.c_float), ("eps", ctypes.c_float),
         ("P", ctypes.c_void_p), ("On", ctypes.c_void_p), ("Y", ctypes.c_void_p), ("ctl", ctypes.c_void_p),
-        ("NS", ctypes.c_int32), ("ts", ctypes.c_void_p),
+        ("NS", ctypes.c_int32),
     ]
 
 
@@ -1566,7 +1508,7 @@ class KdaPersistLayer:
         if profile:
             self.defs = self.defs + ("PROF",)
         _, flags = _split_defs(self.defs)
-        check_h90_flags(H, flags)
+        check_build_options(H, flags)
         self.pair = "PAIR" in flags
         self.lon = "LON" in flags
         self.sms = torch.cuda.get_device_properties(dev).multi_processor_count
@@ -1585,11 +1527,10 @@ class KdaPersistLayer:
         else:
             self._on = torch.zeros(6, D, device=dev, dtype=torch.bfloat16)
         self.Y = torch.zeros(6, HID, device=dev, dtype=torch.bfloat16)
-        self.ts = torch.zeros(self.sms, 16, device=dev, dtype=torch.int64)
         self._built: set[int] = set()
 
-    def clone_with_defs(self, defs: tuple) -> "KdaPersistLayer":
-        """The same layer's weights in another build (own scratch): H90's in-server bitwise check reference."""
+    def clone_with_defs(self, defs: tuple) -> KdaPersistLayer:
+        """The same layer's weights in another build (own scratch): the reference of the in-server bitwise check."""
         return KdaPersistLayer(qkvbfg_weight=self.W, f_b_weight=self.Wfb, g_b_weight=self.Wgb, conv_weight=self.convw,
                                a_log=self.alog, dt_bias=self.dtb, norm_weight=self.normw, o_proj_weight=self.Wo,
                                lower_bound=self.lower_bound, eps=self.eps, defs=defs)
@@ -1653,7 +1594,7 @@ class KdaPersistLayer:
         s.ringb, s.rb_row, s.rb_h, s.rb_t = _ptr(rb), rb.stride(0), rb.stride(1), rb.stride(2)
         s.lower_bound, s.eps = self.lower_bound, self.eps
         s.P, s.On, s.Y, s.ctl = _ptr(self.P), _ptr(self.On3 if self.lon else self._on), _ptr(self.Y), _ptr(self.ctl)
-        s.NS, s.ts = self.ns, _ptr(self.ts)
+        s.NS = self.ns
         if stream is None:
             stream = torch.cuda.current_stream().cuda_stream
         # PAIR: the grid is sized on the T=6 build; T=5 needs less shared memory, so at least as many clusters fit
