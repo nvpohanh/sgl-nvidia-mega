@@ -9,7 +9,7 @@ import os
 from typing import Any, Callable, Optional
 
 import torch
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
 from sgl_nvidia_mega.glm5_next import SWIGLU_LIMIT
 from sgl_nvidia_mega.glm5_next.runtime import hooks
@@ -28,7 +28,11 @@ from sgl_nvidia_mega.glm5_next.sm103.moe.mega_moe_flash_runtime import (
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": ("BuildContext", "deadline_s", "Step"),
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "BuildContext",
+        "deadline_s",
+        "Step",
+    ),
 }
 
 logger = logging.getLogger(__name__)

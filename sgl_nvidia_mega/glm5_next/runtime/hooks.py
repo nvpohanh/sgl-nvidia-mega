@@ -3,7 +3,7 @@
 """Live HookRegistry wiring for GLM-5.3-Flash SM103 slots.
 
 Hooks are registered only when ``BuiltGlm5Next.build`` or
-``BuiltGlm5NextDraft._build`` runs under ``--enable-nvidia-megakernel``.
+``BuiltGlm5NextDraft._build`` runs under ``--enable-megakernel``.
 Nothing is registered at plugin import or ``plugin.register()`` time.
 All per-layer megakernel state lives in module registries keyed by ``id(...)``
 so SGLang module instances are never mutated with private attributes.

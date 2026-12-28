@@ -13,12 +13,13 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
-from sglang.srt.kernel_plugins.nvidia import binding as guards
+from provider_admission import admission
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.model_executor.cuda_graph_config import default_cuda_graph_config
 from sglang.srt.server_args import ServerArgs
 
 from sgl_nvidia_mega import plugin
+from sgl_nvidia_mega.common.host import host_module
 from sgl_nvidia_mega.glm5_next import (
     ARCHITECTURE,
     DRAFT_ARCHITECTURE,
@@ -39,6 +40,8 @@ from sgl_nvidia_mega.glm5_next.sm103.kda import verify as kda_verify
 from sgl_nvidia_mega.glm5_next.sm103.mhc import api as mhc_api
 from sgl_nvidia_mega.glm5_next.sm103.moe import constants as moe_constants
 from sgl_nvidia_mega.glm5_next.sm103.moe import mega_moe_flash_runtime as moe_runtime
+
+guards = host_module()
 
 _ISOLATED_ENVS = (
     plugin.PARITY_SORT_ENV,
@@ -62,7 +65,7 @@ def registered(monkeypatch):
 
 DOCUMENTED_TP8 = dict(
     model_path="dummy",
-    enable_nvidia_megakernel=True,
+    enable_megakernel=True,
     tp_size=8,
     nnodes=2,
     kv_cache_dtype="fp8_e4m3",
@@ -85,14 +88,13 @@ def _refusal(text=None, dtype="bfloat16", isa="sm_103", **args) -> str:
         text_config=SimpleNamespace(**{**HF_CONFIG, **(text or {})}),
     )
     with (
-        patch.object(guards, "plugin_reasons", return_value=[]),
-        patch.object(guards, "device_isa", return_value=isa),
+        admission(guards, isa) as resolve,
         patch.object(guards, "model_config_of") as model_config,
         patch.object(spec, "toolchain_reasons", return_value=[]),
     ):
         model_config.return_value = SimpleNamespace(hf_config=hf_config, dtype=dtype)
         try:
-            guards.handle_nvidia_megakernel(ServerArgs(**{**DOCUMENTED_TP8, **args}))
+            resolve(ServerArgs(**{**DOCUMENTED_TP8, **args}))
         except ValueError as exc:
             return str(exc)
     return ""
@@ -116,9 +118,44 @@ def test_unsupported_tp_sizes_are_refused(tp_size):
 
 
 @pytest.mark.parametrize("isa", ["sm_100", "sm_107"])
-def test_unsupported_isas_are_refused(isa):
+def test_unsupported_device_targets_are_refused(isa):
     msg = _refusal(isa=isa)
     assert msg != ""
+
+
+def test_spec_declares_the_shared_contract():
+    from sgl_nvidia_mega.common.spec import (
+        API_VERSION,
+        NvidiaMegakernelSpec,
+        NvidiaRequirements,
+    )
+
+    for served in (spec.SPEC, draft.SPEC):
+        assert isinstance(served, NvidiaMegakernelSpec)
+        assert isinstance(served.requires, NvidiaRequirements)
+        assert served.api_version == API_VERSION
+        assert served.requires.device_targets == spec.DEVICE_TARGETS
+    # the launch options the target accepts beyond SGLang's startup defaults
+    for arg in (
+        "speculative_algorithm",
+        "nnodes",
+        "enable_hierarchical_cache",
+        "disaggregation_decode_enable_offload_kvcache",
+        "enable_lmcache",
+        "enable_flexkv",
+        "disaggregation_mode",
+    ):
+        assert arg in spec.SPEC.requires.server_args, arg
+    assert set(draft.SPEC.requires.server_args) == {"speculative_algorithm", "nnodes"}
+
+
+def test_hierarchical_cache_is_accepted():
+    assert _refusal(enable_hierarchical_cache=True) == ""
+
+
+def test_launch_options_outside_the_spec_are_refused():
+    msg = _refusal(enable_two_batch_overlap=True)
+    assert "enable_two_batch_overlap" in msg, msg
 
 
 def test_wrong_swiglu_limit_is_refused():
