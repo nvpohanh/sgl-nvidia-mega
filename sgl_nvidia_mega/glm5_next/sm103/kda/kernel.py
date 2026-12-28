@@ -219,8 +219,10 @@ class KdaClusterSplit:
         assert self.staged or not self.evict
 
         # Token-owned prologue when T == cluster in ReplaySSM verify: each CTA p
-        # convolves, activates, normalizes token p's q/k and multicasts via DSMEM.
-        self.owned_tokens = replayssm and tokens == self.cluster
+        # convolves, activates, normalizes token p's q/k and multicasts via DSMEM. With the folded gate
+        # projection the generic prologue serves T == cluster as well (e.g. T = 8 on C = 8): the owned
+        # prologue is not built with fold_gate_proj.
+        self.owned_tokens = replayssm and tokens == self.cluster and not self.fold_gate_proj
         assert not (self.ragged and self.owned_tokens)
         assert not (self.fold_gate_proj and self.owned_tokens)
         if self.owned_tokens and not _OWNED_LOGGED:
