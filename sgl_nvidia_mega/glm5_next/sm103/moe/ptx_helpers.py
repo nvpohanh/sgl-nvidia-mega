@@ -677,33 +677,7 @@ def routing_weight(scale, score, total):
     return code, "=f,f,f,f", (Float32(scale), Float32(score), Float32(total))
 
 
-# ---------------------------------------------------------------------------- opt/moe-engine additions
-
-
-@ptx_op()
-def prefetch_tensormap(tmap):
-    """Pull the TMA descriptor into the descriptor cache before its first use."""
-    return "prefetch.tensormap [$0];", "l", (Int64(tmap),)
-
-
-@ptx_op(Uint64)
-def globaltimer():
-    return "mov.u64 $0, %globaltimer;", "=l", ()
-
-
-@ptx_op(Uint32)
-def smid():
-    return "mov.u32 $0, %smid;", "=r", ()
-
-
-@ptx_op()
-def st_global_u64(address, value):
-    return "st.global.u64 [$0], $1;", "l,l", (Int64(address), Uint64(value))
-
-
-@ptx_op()
-def st_global_b8(address, value):
-    return "st.global.b8 [$0], $1;", "l,r", (Int64(address), Uint32(value))
+# ---------------------------------------------------------------------------- fused input quant and fast pack
 
 
 @ptx_op((Uint32, Uint32, Uint32, Uint32))

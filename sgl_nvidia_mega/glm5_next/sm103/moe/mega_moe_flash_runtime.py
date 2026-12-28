@@ -69,8 +69,8 @@ MOE_FLASH_MAX_M_ENV = "SGLANG_NVIDIA_MEGA_MOE_FLASH_MAX_M"
 def mega_nvfp4_moe_max_m() -> int:
     """moe_flash dispatch ceiling: MOE_FLASH_MAX_M (16) unless SGLANG_NVIDIA_MEGA_MOE_FLASH_MAX_M
     raises it (clamped to [1, MAX_ROWS = 32]: the engine's pack, tile tables, ids/weights and
-    out_fp32 buffers all hold 32 rows; oneshot_ar_mhc serves M <= 32). H17: TP4 MTP-5 B=3 verify
-    is 18 rows, which otherwise hands back to SGLang's MoE."""
+    out_fp32 buffers all hold 32 rows; oneshot_ar_mhc serves M <= 32). For example the TP4 MTP-5 B=3
+    verify is 18 rows, which otherwise hands back to SGLang's MoE."""
     raw = os.environ.get(MOE_FLASH_MAX_M_ENV, "").strip()
     if not raw:
         return MOE_FLASH_MAX_M
@@ -95,18 +95,21 @@ def fused_route_max_m() -> int:
     return max(0, min(val, MAX_ROWS))
 
 
-MOE_FQ_ENV = "SGLANG_NVIDIA_MEGA_MOE_FQ"
-MOE_EARLY_ENV = "SGLANG_NVIDIA_MEGA_MOE_EARLY"
+# Small-M engine options (all default off, read once per runtime so capture and replay agree):
+# - FUSED_INPUT_QUANT: the engine quantizes BF16 x to NVFP4 itself for M <= 8, with FlashInfer
+#   fp4_quantize's exact math (bitwise the same FP4 bytes and scales as the separate quantize launch).
+# - FAST_PACK: for pre-routed engines at M <= 8, warp 0 builds the tile tables with warp primitives and
+#   the TMA producer starts before the CTA/cluster barriers.
+# - RING_DEPTH: weight-ring depth of every cluster, 2 or 3 (unset = the full ring of 4).
+# - QUANT_BEFORE_WAIT: with FUSED_INPUT_QUANT and FAST_PACK, the x loads and NVFP4 staging run before
+#   griddepcontrol.wait; the standalone route kernel then triggers its dependents only after its own
+#   wait, so x is complete when the engine starts.
+MOE_FQ_ENV = "SGLANG_NVIDIA_MEGA_MOE_FUSED_INPUT_QUANT"
 MOE_FQ_MAX_M = 8  # engine staging rows (engine_flash.XST_ROWS)
-# opt/moe-pack (default off): warp-0 fast pack + early producer for pre-routed engines at M <= 8
-# (MOE_FP=1), and light-cluster ring depth for last-round balance (MOE_BAL = 1 auto | 2 | 3).
-MOE_FP_ENV = "SGLANG_NVIDIA_MEGA_MOE_FP"
-MOE_BAL_ENV = "SGLANG_NVIDIA_MEGA_MOE_BAL"
-MOE_DEPTH_ENV = "SGLANG_NVIDIA_MEGA_MOE_DEPTH"  # ring depth of every cluster: 0 (4) | 2 | 3
+MOE_FP_ENV = "SGLANG_NVIDIA_MEGA_MOE_FAST_PACK"
+MOE_DEPTH_ENV = "SGLANG_NVIDIA_MEGA_MOE_RING_DEPTH"
 MOE_FP_MAX_M = 8  # engine_flash.FP_MAX_ROWS
-# H43 (default off): FQ x loads + NVFP4 staging before griddepcontrol.wait on the pre-routed FQ+FP engine;
-# the standalone route kernel then triggers its dependents only after its own wait (x complete).
-MOE_XPRE_ENV = "SGLANG_NVIDIA_MEGA_MOE_XPRE"
+MOE_XPRE_ENV = "SGLANG_NVIDIA_MEGA_MOE_QUANT_BEFORE_WAIT"
 
 
 def _env_choice(name: str, allowed: Tuple[int, ...]) -> int:
@@ -121,71 +124,6 @@ def _env_choice(name: str, allowed: Tuple[int, ...]) -> int:
 
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
-
-
-# H17 measurement only (default off; it adds ~5 small kernels per MoE layer, so never in a timed arm):
-# SGLANG_NVIDIA_MEGA_MOE_UNION_STATS=1 accumulates, per verify/decode row count m, the routed-expert union
-# (distinct experts), the engine tile count (sum over experts of ceil(rows/8)) and the number of experts with
-# > 8 rows, on the device (CUDA-graph safe: static shapes), and a daemon thread on TP rank 0 logs them every
-# SGLANG_NVIDIA_MEGA_MOE_UNION_STATS_S seconds ("MOE_UNION m=.. calls=.. union=.. tiles=.. over8=..").
-MOE_UNION_STATS_ENV = "SGLANG_NVIDIA_MEGA_MOE_UNION_STATS"
-
-
-class _UnionStats:
-    def __init__(self, device: torch.device) -> None:
-        import threading
-
-        self.device = device
-        # [m, (calls, union, tiles, over8, union^2)] for m = 0..32
-        self.acc = torch.zeros((MAX_ROWS + 1, 5), dtype=torch.float64, device=device)
-        self.ones = torch.ones((MAX_ROWS * TOP_K,), dtype=torch.int32, device=device)
-        self.cnt = torch.zeros((NUM_EXPERTS,), dtype=torch.int32, device=device)
-        self.period = float(os.environ.get(MOE_UNION_STATS_ENV + "_S", "15") or 15)
-        self.rank0 = True
-        try:
-            import torch.distributed as dist
-
-            self.rank0 = (not dist.is_initialized()) or dist.get_rank() == 0
-        except Exception:  # noqa: BLE001
-            pass
-        if self.rank0:
-            threading.Thread(target=self._loop, daemon=True, name="moe-union-stats").start()
-
-    def record(self, ids: torch.Tensor, m: int) -> None:
-        flat = ids[:m].reshape(-1).to(torch.int64)
-        self.cnt.zero_()
-        self.cnt.index_add_(0, flat, self.ones[: flat.numel()])
-        c = self.cnt
-        u = (c > 0).sum().to(torch.float64)
-        t = ((c + 7) // 8).sum().to(torch.float64)
-        o = (c > 8).sum().to(torch.float64)
-        row = torch.stack([torch.ones_like(u), u, t, o, u * u])
-        self.acc[m].add_(row)
-
-    def _loop(self) -> None:
-        import time
-
-        torch.cuda.set_device(self.device)
-        last = None
-        while True:
-            time.sleep(self.period)
-            try:
-                a = self.acc.cpu()
-            except Exception as exc:  # noqa: BLE001
-                logger.info("MOE_UNION read failed: %r", exc)
-                continue
-            if last is not None and torch.equal(a, last):
-                continue
-            last = a
-            for m in range(1, MAX_ROWS + 1):
-                n = float(a[m, 0])
-                if n > 0:
-                    mu = float(a[m, 1]) / n
-                    sd = max(0.0, float(a[m, 4]) / n - mu * mu) ** 0.5
-                    logger.info(
-                        "MOE_UNION m=%d calls=%d union=%.2f sd=%.2f tiles=%.2f over8=%.3f",
-                        m, int(n), mu, sd, float(a[m, 2]) / n, float(a[m, 3]) / n,
-                    )
 
 
 def get_prepared_moe_layer(experts: object) -> Optional[PreparedMoeLayer]:
@@ -285,13 +223,8 @@ class MegaMoeFlashRuntime:
         self.device = device
         self.max_m = mega_nvfp4_moe_max_m()
         self.fused_route_max_m = min(fused_route_max_m(), self.max_m)
-        # opt/moe-engine (default off; read once so capture and replay agree):
-        #   MOE_FQ: NVFP4 input quantization fused into the engine for M <= 8 (FlashInfer-exact)
-        #   MOE_EARLY: early cluster arrive + tensormap prefetch before griddepcontrol.wait
         self.fuse_quant = _env_flag(MOE_FQ_ENV)
-        self.early = _env_flag(MOE_EARLY_ENV)
         self.fast_pack = _env_flag(MOE_FP_ENV)
-        self.bal = _env_choice(MOE_BAL_ENV, (0, 1, 2, 3))
         self.depth = _env_choice(MOE_DEPTH_ENV, (0, 2, 3))
         self.xpre = _env_flag(MOE_XPRE_ENV) and self.fuse_quant and self.fast_pack
         dev_idx = (
@@ -305,7 +238,6 @@ class MegaMoeFlashRuntime:
         self.ids_buf = torch.empty((32, TOP_K), dtype=torch.int32, device=device)
         self.wts_buf = torch.empty((32, TOP_K), dtype=torch.float32, device=device)
 
-        self.union_stats = _UnionStats(device) if _env_flag(MOE_UNION_STATS_ENV) else None
         self._engine_cache: Dict[Tuple, object] = {}
         self._route_cache: Dict[Tuple[bool, bool], object] = {}
         self._fin_cache: Dict[bool, object] = {}
@@ -379,12 +311,9 @@ class MegaMoeFlashRuntime:
         logits_bf16: bool,
         bias_bf16: bool,
         fuse_quant: bool = False,
-        early: Optional[bool] = None,
         fast_pack: bool = False,
         xpre: bool = False,
     ):
-        if early is None:
-            early = self.early
         if fused_route:
             fast_pack = False
         xpre = bool(xpre) and bool(fuse_quant) and bool(fast_pack) and not fused_route
@@ -396,9 +325,7 @@ class MegaMoeFlashRuntime:
             bool(logits_bf16) if fused_route else False,
             bool(bias_bf16) if fused_route else False,
             bool(fuse_quant),
-            bool(early),
             bool(fast_pack),
-            int(self.bal),
             int(self.depth),
             bool(xpre),
         )
@@ -425,11 +352,9 @@ class MegaMoeFlashRuntime:
                     logits_bf16=key[4],
                     bias_bf16=key[5],
                     fuse_quant=key[6],
-                    early=key[7],
-                    fast_pack=key[8],
-                    bal=key[9],
-                    depth=key[10],
-                    xpre=key[11],
+                    fast_pack=key[7],
+                    depth=key[8],
+                    xpre=key[9],
                 ),
                 z,
                 z,
@@ -467,15 +392,19 @@ class MegaMoeFlashRuntime:
         if self.fast_pack:
             fp_qas = sorted({_pick_q_acc(inter, m) for m in range(1, MOE_FP_MAX_M + 1)})
             for qa in fp_qas:
-                self._get_engine(inter, qa, swiglu_limit, False, False, False, False, None, True)
+                self._get_engine(inter, qa, swiglu_limit, False, False, False, fast_pack=True)
         if self.fuse_quant:
             fq_qas = sorted({_pick_q_acc(inter, m) for m in range(1, MOE_FQ_MAX_M + 1)})
             for qa in fq_qas:
                 self._get_engine(inter, qa, swiglu_limit, False, False, False, True)
                 if self.fast_pack:
-                    self._get_engine(inter, qa, swiglu_limit, False, False, False, True, None, True)
+                    self._get_engine(
+                        inter, qa, swiglu_limit, False, False, False, True, fast_pack=True
+                    )
                     if self.xpre:
-                        self._get_engine(inter, qa, swiglu_limit, False, False, False, True, None, True, True)
+                        self._get_engine(
+                            inter, qa, swiglu_limit, False, False, False, True, fast_pack=True, xpre=True
+                        )
         # Routing + fused_route=True engines (for M <= fused_route_max_m), one per q_acc the
         # fused range can pick (TP4: q_acc 1 for M <= 6, 2 above; TP8: 1 for M <= 8).
         fused_qas = sorted(
@@ -554,9 +483,9 @@ class MegaMoeFlashRuntime:
             if routed_scaling_factor != 1.0:
                 wts_arg = wts_arg * float(routed_scaling_factor)
             wts_arg = wts_arg.contiguous()
-            eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp)
-            if self.union_stats is not None:
-                self.union_stats.record(ids_arg, m)
+            eng = self._get_engine(
+                inter, qa, swiglu_limit, False, False, False, fq, fast_pack=fp
+            )
             id_ptr = Int64(ids_arg.data_ptr())
             wt_ptr = Int64(wts_arg.data_ptr())
         else:
@@ -587,9 +516,9 @@ class MegaMoeFlashRuntime:
                     Int32(m),
                     cstr,
                 )
-                eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp)
-                if self.union_stats is not None:
-                    self.union_stats.record(self.ids_buf, m)
+                eng = self._get_engine(
+                    inter, qa, swiglu_limit, False, False, False, fq, fast_pack=fp, xpre=xp
+                )
                 id_ptr = Int64(self.ids_buf.data_ptr())
                 wt_ptr = Int64(self.wts_buf.data_ptr())
 

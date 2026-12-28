@@ -101,7 +101,7 @@ M_NUNITS = M_NBLOCKS + 4
 MISC_BYTES = ((M_NUNITS + 4 + 127) // 128) * 128
 SMEM_BYTES = OFF_MISC + MISC_BYTES  # ~204.5 KiB <= 227 KiB
 
-# opt/moe-engine: fused NVFP4 input quantization (fuse_quant=True, rows <= XST_ROWS).
+# Fused NVFP4 input quantization (fuse_quant=True, rows <= XST_ROWS).
 # This CTA's K slice of every token row is quantized ONCE into a staging area; the X gather
 # warp then copies rows from SMEM instead of re-reading global FP4/SF per tile.
 XST_ROWS = 8
@@ -110,9 +110,8 @@ OFF_XST_SF = OFF_XST + XST_ROWS * (K_CTA // 2)  # 8 rows x 64 E4M3 block scales
 OFF_XST_BAR = OFF_XST_SF + XST_ROWS * (K_CTA // 16)  # 1 mbarrier (count 4 epilogue warps)
 SMEM_BYTES_FQ = OFF_XST_BAR + 128
 XST_BLOCKS_PER_THREAD = (XST_ROWS * (K_CTA // 16)) // 128  # 512 blocks / 128 threads = 4
-TRACE_SLOTS = 32  # u64 per CTA (trace_addr != 0)
 
-# opt/moe-pack fast pack (fast_pack=True, rows <= 8): warp 0 alone builds the tile tables with warp
+# Fast pack (fast_pack=True, rows <= 8): warp 0 alone builds the tile tables with warp
 # primitives (no fns loop, no __syncthreads), publishes them with a named barrier and goes straight
 # on to issue its TMAs; the epilogue warps quantize x (FQ) concurrently instead of after pack.
 FP_MAX_ROWS = 8
@@ -182,11 +181,7 @@ class Nvfp4MoeSmallM_Flash:
         logits_bf16: bool = True,
         bias_bf16: bool = False,
         fuse_quant: bool = False,
-        early: bool = False,
-        trace_addr: int = 0,
-        xdump_addr: int = 0,
         fast_pack: bool = False,
-        bal: int = 0,
         depth: int = 0,
         xpre: bool = False,
     ):
@@ -211,33 +206,20 @@ class Nvfp4MoeSmallM_Flash:
         # fuse_quant: x_fp4 -> BF16 hidden_states [rows, 4096], x_sf -> FP32 global scale
         # (w13_input_scale_quant[0]); FlashInfer fp4_quantize(sf_vec 16, linear SF) math in-kernel.
         self.fuse_quant = bool(fuse_quant)
-        # early: cluster barrier arrive before griddepcontrol.wait (wait deferred to the first
-        # DSMEM use) + prefetch.tensormap of the FC1 descriptor before griddepcontrol.wait.
-        self.early = bool(early)
-        self.trace_addr = int(trace_addr)
-        self.xdump_addr = int(xdump_addr)
         self.smem_bytes = SMEM_BYTES_FQ if self.fuse_quant else SMEM_BYTES
-        # opt/moe-pack knobs (default off):
         #   fast_pack: warp-0 tile tables + named-barrier publish + early producer (rows <= 8).
-        #   bal:       ring depth of "light" clusters (fewer units than the busiest cluster): 2 | 3,
-        #              or 1 = auto (off if the busiest cluster has <= 2 blocks, 2 if <= 6, else 3).
-        #              Heavy clusters then get a larger share of HBM bandwidth before the last round.
-        #   depth:     ring depth (2 | 3) of EVERY cluster (0 = the full ring of 4): fewer weight bytes
-        #              in flight per SM (kb9: 144 x 147 KB oversubscribes HBM; 3 is faster). A light
-        #              cluster uses min(depth, bal depth).
+        #   depth:     ring depth (2 | 3) of every cluster (0 = the full ring of 4): fewer weight bytes
+        #              in flight per SM (144 CTAs x 147 KB oversubscribes HBM at small M).
         if fast_pack and fused_route:
             raise ValueError("fast_pack requires pre-routed ids (fused_route=False)")
-        # H43 xpre: the FQ x loads + NVFP4 staging run BEFORE griddepcontrol.wait (they read only x and
+        # xpre: the FQ x loads + NVFP4 staging run BEFORE griddepcontrol.wait (they read only x and
         # the static global scale, not the routing). Legal only when x is complete at launch, i.e. the
         # predecessor (MoeRouteTop8_Flash with trigger_after_wait=True) triggers launch_dependents only
         # after its own griddepcontrol.wait (router GEMM, and hence the AR that wrote x, complete).
         if xpre and not (fuse_quant and fast_pack and not fused_route):
             raise ValueError("xpre requires fuse_quant and fast_pack on a pre-routed engine")
         self.xpre = bool(xpre)
-        if bal not in (0, 1, 2, 3):
-            raise ValueError(f"bal must be 0, 1 (auto), 2 or 3, got {bal}")
         self.fast_pack = bool(fast_pack)
-        self.bal = int(bal)
         if depth not in (0, 2, 3):
             raise ValueError(f"depth must be 0, 2 or 3, got {depth}")
         self.depth = int(depth)
@@ -257,36 +239,14 @@ class Nvfp4MoeSmallM_Flash:
             "logits_bf16": self.logits_bf16,
             "bias_bf16": self.bias_bf16,
             "fuse_quant": self.fuse_quant,
-            "early": self.early,
             "fast_pack": self.fast_pack,
-            "bal": self.bal,
             "depth": self.depth,
             "xpre": self.xpre,
-            "trace": self.trace_addr != 0,
         }
 
     @cute.jit
-    def tr(self, slot: cutlass.Constexpr[int]):
-        """Trace: globaltimer (ns) into trace[block, slot] (compiled out when trace_addr == 0)."""
-        if cutlass.const_expr(self.trace_addr != 0):
-            blk, _, _ = cute.arch.block_idx()
-            P.st_global_u64(
-                Int64(self.trace_addr) + Int64(blk * TRACE_SLOTS + slot) * 8,
-                P.globaltimer(),
-            )
-
-    @cute.jit
-    def tr_val(self, slot: cutlass.Constexpr[int], val):
-        if cutlass.const_expr(self.trace_addr != 0):
-            blk, _, _ = cute.arch.block_idx()
-            P.st_global_u64(
-                Int64(self.trace_addr) + Int64(blk * TRACE_SLOTS + slot) * 8,
-                Uint64(val),
-            )
-
-    @cute.jit
-    def stage_quant(self, xq, gsv, base, crank, et, lane):
-        """Epilogue warps (et 0..127): finish the FlashInfer-exact NVFP4 quantization of the
+    def stage_quant(self, xq, gsv, base, crank, lane):
+        """Epilogue warps (threads 64..191): finish the FlashInfer-exact NVFP4 quantization of the
         BF16 words loaded before pack (xq) into the SMEM staging rows; arrive on OFF_XST_BAR."""
         for sidx in cutlass.range_constexpr(XST_BLOCKS_PER_THREAD):
             lo, hi, ok, b = xq[sidx]
@@ -307,20 +267,9 @@ class Nvfp4MoeSmallM_Flash:
                 w1 = P.e2m1x8(*q[8:16])
                 P.st_shared_v2(base + OFF_XST + r * (K_CTA // 2) + j * 8, w0, w1)
                 P.st_shared_b8(base + OFF_XST_SF + r * (K_CTA // 16) + j, sf)
-                if cutlass.const_expr(self.xdump_addr != 0):
-                    dst = Int64(self.xdump_addr) + Int64(r * FC1_BYTES + crank * (K_CTA // 2) + j * 8)
-                    P.st_global_v2_u32(dst, w0, w1)
-                    P.st_global_b8(
-                        Int64(self.xdump_addr) + Int64(XST_ROWS * FC1_BYTES)
-                        + Int64(r * FC1_SF + crank * (K_CTA // 16) + j),
-                        sf,
-                    )
         cute.arch.sync_warp()
         if lane == 0:
             P.mbarrier_arrive(base + OFF_XST_BAR)
-        if cutlass.const_expr(self.trace_addr != 0):
-            if et == 0:
-                self.tr(17)
 
     @cute.jit
     def route_in_smem(self, logits, bias, rscale, rows, base, warp, lane):
@@ -389,9 +338,6 @@ class Nvfp4MoeSmallM_Flash:
                 P.atom_or_shared(base + PACK_MASK + e * 4, Uint32(1) << Uint32(r))
                 P.st_shared_f32(base + PACK_W + (e * 32 + r) * 4, w)
         cute.arch.sync_threads()
-        if cutlass.const_expr(self.trace_addr != 0):
-            if tid == 0:
-                self.tr(19)
 
         m = P.ld_shared_u32(base + PACK_MASK + tid * 4)
         cnt = P.popc(m)
@@ -405,9 +351,6 @@ class Nvfp4MoeSmallM_Flash:
         if lane == 31:
             P.st_shared_u32(base + PACK_WSUM + warp * 4, Uint32(val))
         cute.arch.sync_threads()
-        if cutlass.const_expr(self.trace_addr != 0):
-            if tid == 0:
-                self.tr(20)
 
         # Prefix sum across all 9 warps (d = 1, 2, 4, 8 -> lane 8 has total ntiles)
         if warp == 0:
@@ -432,9 +375,6 @@ class Nvfp4MoeSmallM_Flash:
                 P.st_shared_u32(misc + M_NBLOCKS, Uint32(nblocks))
                 P.st_shared_u32(misc + M_NUNITS, Uint32(nblocks * self.q_acc))
         cute.arch.sync_threads()
-        if cutlass.const_expr(self.trace_addr != 0):
-            if tid == 0:
-                self.tr(21)
 
         wbase = Int32(P.ld_shared_u32(base + PACK_WBASE + warp * 4))
         t0 = wbase + val - nt
@@ -528,8 +468,8 @@ class Nvfp4MoeSmallM_Flash:
 
     @cute.jit
     def throttle(self, misc, it, depth):
-        """bal / depth: issue chunk `it` only once chunk it - depth has been consumed (0 = off)."""
-        if cutlass.const_expr(self.bal != 0 or self.depth != 0):
+        """depth: issue chunk `it` only once chunk it - depth has been consumed (0 = off)."""
+        if cutlass.const_expr(self.depth != 0):
             if (depth > 0) & (it >= depth):
                 j = it - depth
                 P.mbarrier_wait_parity(misc + B_EMPTY + 8 * (j % RING), (j // RING) & 1)
@@ -629,20 +569,6 @@ class Nvfp4MoeSmallM_Flash:
     ):
         policy = P.l2_policy("evict_first")
         depth = Int32(self.depth)
-        if cutlass.const_expr(self.bal != 0):
-            total_b = Int32(P.ld_shared_u32(misc + M_NTILES)) * self.q_groups
-            maxb = (total_b + nclusters - 1) // nclusters
-            light = (nunits // self.q_acc) < maxb
-            dl = Int32(self.bal)
-            if cutlass.const_expr(self.bal == 1):
-                dl = Int32(0)
-                if maxb > 6:
-                    dl = Int32(3)
-                elif maxb > 2:
-                    dl = Int32(2)
-            if light & (dl > 0):
-                if (depth == 0) | (dl < depth):
-                    depth = dl
         if (lane == 0) & (nunits > 0):
             t0, q0, _, _ = self.unit_tile_q(cl, nclusters, Int32(0))
             e0 = P.ld_shared_s32(base + OFF_TILE_E + t0 * 4)
@@ -662,8 +588,6 @@ class Nvfp4MoeSmallM_Flash:
                 )
             pre0 = Int32(npre)
             it = Int32(npre)
-            if cutlass.const_expr(self.trace_addr != 0):
-                self.tr(5)
 
             for k in cutlass.range(nunits + LOOKAHEAD, unroll=1):
                 for part in cutlass.range_constexpr(2):
@@ -720,8 +644,6 @@ class Nvfp4MoeSmallM_Flash:
                                 policy,
                             )
                             it = it + 1
-            if cutlass.const_expr(self.trace_addr != 0):
-                self.tr(16)
             self.ring_tail(misc, it)
         cute.arch.sync_warp()
 
@@ -750,9 +672,6 @@ class Nvfp4MoeSmallM_Flash:
                 for c in cutlass.range_constexpr(FC1_CHUNKS):
                     s = it % RING
                     P.mbarrier_wait_parity(misc + B_FULL + 8 * s, (it // RING) & 1)
-                    if cutlass.const_expr(self.trace_addr != 0 and c == 0):
-                        if k == 0:
-                            self.tr(6)
                     P.mbarrier_wait_parity(misc + B_SFA_FULL + 8 * s, (it // RING) & 1)
                     P.tc_fence_after()
                     a0 = P.smem_desc(s_ring + s * BIG, 16, 1024, 2)
@@ -801,9 +720,6 @@ class Nvfp4MoeSmallM_Flash:
                 acc_flag = Int32(iql != 0)
                 s = it % RING
                 P.mbarrier_wait_parity(misc + B_FULL + 8 * s, (it // RING) & 1)
-                if cutlass.const_expr(self.trace_addr != 0):
-                    if i == nunits - 1:
-                        self.tr(15)
                 P.mbarrier_wait_parity(misc + B_SFA_FULL + 8 * s, (it // RING) & 1)
                 P.tc_fence_after()
                 a0 = P.smem_desc(s_ring + s * BIG, 128, 256, 0)
@@ -1022,9 +938,6 @@ class Nvfp4MoeSmallM_Flash:
             cute.arch.sync_warp()
             if lane == 0:
                 P.mbarrier_arrive(misc + B_XREADY + 8 * xb)
-            if cutlass.const_expr(self.trace_addr != 0):
-                if (blk == 0) & (lane == 0):
-                    self.tr(14)
 
     # ------------------------------------------------------------ warps 2..5: epilogue
     @cute.jit
@@ -1082,11 +995,6 @@ class Nvfp4MoeSmallM_Flash:
                             ".relaxed.cluster",
                         )
                 P.mbarrier_wait_parity(misc + B_ACC1_FULL + 8 * b, (k >> 1) & 1)
-                if cutlass.const_expr(self.trace_addr != 0):
-                    if (et == 0) & (k == 0):
-                        self.tr(7)
-                    if (et == 0) & (k == nunits - 1):
-                        self.tr(9)
                 P.tc_fence_after()
                 va, vb = P.tmem_load4_pair(
                     lane_base + T_ACC1 + 8 * b,
@@ -1164,9 +1072,6 @@ class Nvfp4MoeSmallM_Flash:
                 cute.arch.barrier(barrier_id=3 + qd, number_of_threads=32)
                 if lane == 0:
                     P.mbarrier_arrive(misc + B_HREADY + 8 * (k % H_BUFS))
-                if cutlass.const_expr(self.trace_addr != 0):
-                    if (et == 0) & (k == 0):
-                        self.tr(8)
 
             if (k >= LOOKAHEAD) & (k - LOOKAHEAD < nunits):
                 i = k - LOOKAHEAD
@@ -1175,9 +1080,6 @@ class Nvfp4MoeSmallM_Flash:
                 if iql == self.q_acc - 1:
                     ab = iblk & 1
                     P.mbarrier_wait_parity(misc + B_ACC2_FULL + 8 * ab, (iblk >> 1) & 1)
-                    if cutlass.const_expr(self.trace_addr != 0):
-                        if (et == 0) & (i == nunits - 1):
-                            self.tr(10)
                     P.tc_fence_after()
                     P.fence_proxy_async_shared_cta()
                     acc2 = lane_base + T_ACC2_A
@@ -1212,9 +1114,6 @@ class Nvfp4MoeSmallM_Flash:
                                         q + 512 * t,
                                         P.mul_f32(s, d[4 * t + n]),
                                     )
-        if cutlass.const_expr(self.trace_addr != 0):
-            if et == 0:
-                self.tr(11)
 
     # ---------------------------------------------------------------------- entry points
     @cute.jit
@@ -1296,10 +1195,6 @@ class Nvfp4MoeSmallM_Flash:
         cl = block // CLUSTER
         P.trap_if(Int32(cute.arch.cluster_size() != CLUSTER))
         P.pdl_launch_dependents()
-        if cutlass.const_expr(self.trace_addr != 0):
-            if tid == 0:
-                self.tr(0)
-                self.tr_val(30, P.smid())
 
         sm = SmemAllocator().allocate_tensor(Uint8, cute.make_layout(self.smem_bytes), 1024)
         base = Int32(sm.iterator.toint())
@@ -1348,18 +1243,9 @@ class Nvfp4MoeSmallM_Flash:
         P.tc_fence_before()
         cute.arch.sync_threads()
         P.tc_fence_after()
-        if cutlass.const_expr(self.early):
-            # mbarrier inits are fenced (release.cluster) above: arrive now, wait after pack, so
-            # the cluster round trip overlaps griddepcontrol.wait + routing + pack.
-            if tid == 0:
-                P.prefetch_tensormap(tmap.get_ptr().toint())
-            cute.arch.cluster_arrive_relaxed(aligned=True)
-        if cutlass.const_expr(self.trace_addr != 0):
-            if tid == 0:
-                self.tr(1)
 
         # Fused quantization: issue this thread's BF16 loads now so they fly during pack
-        # (H43 xpre: before griddepcontrol.wait, and quantize/stage them before it too).
+        # (xpre: before griddepcontrol.wait, and quantize/stage them before it too).
         xq = []
         gsv = Float32(0.0)
         if cutlass.const_expr(self.xpre):
@@ -1375,12 +1261,9 @@ class Nvfp4MoeSmallM_Flash:
                 hi = P.ld_cg_v4_u32_pred(src + 16, ok)
                 xq.append((lo, hi, ok, b))
             if (warp >= 2) & (warp <= 5):
-                self.stage_quant(xq, gsv, base, crank, tid - 64, lane)
+                self.stage_quant(xq, gsv, base, crank, lane)
 
         P.pdl_wait()
-        if cutlass.const_expr(self.trace_addr != 0):
-            if tid == 0:
-                self.tr(2)
         if cutlass.const_expr(self.fuse_quant and not self.xpre):
             et_q = tid - 64
             isq = Int32((warp >= 2) & (warp <= 5))
@@ -1397,37 +1280,23 @@ class Nvfp4MoeSmallM_Flash:
             P.trap_if(Int32(rows > FP_MAX_ROWS))
             if warp == 0:
                 self.warp_pack(ids, topw, rows, base, misc, cl, nclusters, lane)
-                if cutlass.const_expr(self.trace_addr != 0):
-                    if tid == 0:
-                        self.tr(3)
                 cute.arch.barrier_arrive(barrier_id=FP_BAR, number_of_threads=THREADS)
             else:
                 if cutlass.const_expr(self.fuse_quant and not self.xpre):
                     if (warp >= 2) & (warp <= 5):
-                        self.stage_quant(xq, gsv, base, crank, tid - 64, lane)
+                        self.stage_quant(xq, gsv, base, crank, lane)
                 cute.arch.barrier(barrier_id=FP_BAR, number_of_threads=THREADS)
-            if cutlass.const_expr(not self.early):
-                cute.arch.cluster_arrive_relaxed(aligned=True)
+            cute.arch.cluster_arrive_relaxed(aligned=True)
             # warp 0 (TMA producer, local SMEM / mbarriers only) defers its cluster wait
             if warp != 0:
                 cute.arch.cluster_wait()
-            if cutlass.const_expr(self.trace_addr != 0):
-                if tid == 64:
-                    self.tr(4)
         else:
             if cutlass.const_expr(self.fused_route):
                 self.route_in_smem(ids, topw, rscale, rows, base, warp, lane)
             self.pack_in_smem(ids, topw, rows, base, misc, cl, nclusters, tid, warp, lane)
-            if cutlass.const_expr(self.trace_addr != 0):
-                if tid == 0:
-                    self.tr(3)
 
-            if cutlass.const_expr(not self.early):
-                cute.arch.cluster_arrive_relaxed(aligned=True)
+            cute.arch.cluster_arrive_relaxed(aligned=True)
             cute.arch.cluster_wait()
-            if cutlass.const_expr(self.trace_addr != 0):
-                if tid == 0:
-                    self.tr(4)
 
         tm = Int32(P.ld_shared_u32(misc + M_TMEM))
         nblocks = Int32(P.ld_shared_u32(misc + M_NBLOCKS))
@@ -1452,7 +1321,7 @@ class Nvfp4MoeSmallM_Flash:
             self.mma_warp(base, misc, tm, nunits)
         elif (warp >= 2) & (warp <= 5):
             if cutlass.const_expr(self.fuse_quant and not self.fast_pack):
-                self.stage_quant(xq, gsv, base, crank, tid - 64, lane)
+                self.stage_quant(xq, gsv, base, crank, lane)
             self.epilogue_warps(
                 g1a,
                 g2a,
@@ -1481,17 +1350,10 @@ class Nvfp4MoeSmallM_Flash:
         P.tc_fence_before()
         cute.arch.sync_threads()
         P.tc_fence_after()
-        if cutlass.const_expr(self.trace_addr != 0):
-            if tid == 0:
-                self.tr(12)
-                self.tr_val(31, nunits)
         if warp == 1:
             P.tmem_free(tm, 512)
         cute.arch.cluster_arrive(aligned=True)
         cute.arch.cluster_wait()
-        if cutlass.const_expr(self.trace_addr != 0):
-            if tid == 0:
-                self.tr(13)
 
 
 class Fp32ZeroToBf16:

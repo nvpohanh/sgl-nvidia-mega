@@ -71,7 +71,7 @@ class MoeRouteTop8_Flash:
         bias_bf16: bool = False,
         trigger_after_wait: bool = False,
     ):
-        # H43: trigger_after_wait=True issues griddepcontrol.launch_dependents only after this kernel's
+        # trigger_after_wait=True issues griddepcontrol.launch_dependents only after this kernel's
         # griddepcontrol.wait (the router GEMM, and the AR before it, complete), so a dependent MoE
         # engine may read x before its own wait (engine xpre). The static correction bias is then
         # loaded before the wait as well. Numerics unchanged.

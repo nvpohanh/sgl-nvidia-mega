@@ -622,6 +622,49 @@ def test_fused_route_max_m_env_defaults_parses_and_clamps(monkeypatch):
         moe_runtime.fused_route_max_m()
 
 
+def test_moe_flash_max_m_env_defaults_and_clamps(monkeypatch):
+    env = moe_runtime.MOE_FLASH_MAX_M_ENV
+    monkeypatch.delenv(env, raising=False)
+    assert moe_runtime.mega_nvfp4_moe_max_m() == moe_constants.MOE_FLASH_MAX_M
+    monkeypatch.setenv(env, "18")
+    assert moe_runtime.mega_nvfp4_moe_max_m() == 18
+    monkeypatch.setenv(env, "64")
+    assert moe_runtime.mega_nvfp4_moe_max_m() == moe_constants.MAX_ROWS
+    monkeypatch.setenv(env, "0")
+    assert moe_runtime.mega_nvfp4_moe_max_m() == 1
+
+
+def test_moe_small_m_engine_options_default_off_and_validate(monkeypatch):
+    for env in (
+        moe_runtime.MOE_FQ_ENV,
+        moe_runtime.MOE_FP_ENV,
+        moe_runtime.MOE_DEPTH_ENV,
+        moe_runtime.MOE_XPRE_ENV,
+    ):
+        monkeypatch.delenv(env, raising=False)
+        assert not moe_runtime._env_flag(env)
+    assert moe_runtime._env_choice(moe_runtime.MOE_DEPTH_ENV, (0, 2, 3)) == 0
+    monkeypatch.setenv(moe_runtime.MOE_DEPTH_ENV, "3")
+    assert moe_runtime._env_choice(moe_runtime.MOE_DEPTH_ENV, (0, 2, 3)) == 3
+    monkeypatch.setenv(moe_runtime.MOE_DEPTH_ENV, "4")
+    with pytest.raises(ValueError):
+        moe_runtime._env_choice(moe_runtime.MOE_DEPTH_ENV, (0, 2, 3))
+
+
+def test_moe_engine_option_combinations_are_checked():
+    pytest.importorskip("cutlass")
+    from sgl_nvidia_mega.glm5_next.sm103.moe.engine_flash import Nvfp4MoeSmallM_Flash
+
+    with pytest.raises(ValueError):
+        Nvfp4MoeSmallM_Flash(inter=256, fused_route=True, fast_pack=True)
+    with pytest.raises(ValueError):
+        Nvfp4MoeSmallM_Flash(inter=256, fuse_quant=True, xpre=True)
+    with pytest.raises(ValueError):
+        Nvfp4MoeSmallM_Flash(inter=256, depth=4)
+    eng = Nvfp4MoeSmallM_Flash(inter=256, fuse_quant=True, fast_pack=True, depth=3, xpre=True)
+    assert eng.knobs()["xpre"] and eng.knobs()["depth"] == 3
+
+
 def test_launch_mega_moe_fp32_passes_keyword_args_for_bypassed_and_standard():
     import inspect
 
