@@ -242,8 +242,11 @@ def _prepare_target_model(
         if persist_count > 0:
             prepared["kda_persist"] = persist_count
             if _is_rank0():
-                logger.info("NVIDIA megakernel: persistent KDA verify kernel on %d layers (tokens %s)",
-                            persist_count, persist_tokens)
+                logger.info(
+                    "NVIDIA megakernel: persistent KDA verify kernel on %d layers (tokens %s)",
+                    persist_count,
+                    persist_tokens,
+                )
         if kda_count > 0:
             prepared["kda_cluster"] = kda_count
             live_slots.add("kda_cluster")

@@ -246,7 +246,9 @@ def register_kda_router(linear_attn_module: Any, router: Any) -> None:
 def register_kda_persist(linear_attn_module: Any, layer: Any) -> None:
     _KDA_PERSIST[id(linear_attn_module)] = layer
     if _KDA_PERSIST_BCHECK:
-        ref = layer.clone_with_defs(tuple(d for d in _KDA_PERSIST_BCHECK.split(",") if d))
+        ref = layer.clone_with_defs(
+            tuple(d for d in _KDA_PERSIST_BCHECK.split(",") if d)
+        )
         for t in sorted(layer._built):
             ref.precompile(t)
         _KDA_BCHECK_REF[id(linear_attn_module)] = ref
@@ -911,7 +913,9 @@ def _around_glm5_next_linear_attn_forward(
 
 # Test hook SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_CHECK=N: eager calls only, the first N per layer also run the separate-kernel
 # path on the same inputs and log the differences (Y, ring rows, conv window); the served result is the persistent one.
-_KDA_PERSIST_CHECK = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_CHECK", "0").strip() or 0)
+_KDA_PERSIST_CHECK = int(
+    os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_CHECK", "0").strip() or 0
+)
 _KDA_PERSIST_CHECKED: dict[int, int] = {}
 
 
@@ -963,12 +967,19 @@ def _kda_persist_operands(lin: Any, layer: Any, forward_batch: Any, seq_len: int
         scratch_rows=scratch[:1],
         ring_rows=ring_rows[:1],
         conv_window=cache.intermediate_conv_window[0],
-        rings=(cache.replayssm_rawv, cache.replayssm_rawk, cache.replayssm_g, cache.replayssm_beta),
+        rings=(
+            cache.replayssm_rawv,
+            cache.replayssm_rawk,
+            cache.replayssm_g,
+            cache.replayssm_beta,
+        ),
     )
     return ops, None
 
 
-def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forward_batch: Any):
+def _kda_persist_forward(
+    module: Any, kp: Any, hidden_states: torch.Tensor, forward_batch: Any
+):
     """The persistent KDA half-layer (qkvbfg + conv + recurrence + rings + gated norm + o_proj) in one launch,
     or None to hand back to the separate-kernel path."""
     from sglang.srt.layers.cp.interleave import (
@@ -979,10 +990,16 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
     lin = _kda_linear_backend(forward_batch)
     gathered_rows = hidden_states.shape[0]
     x = cp_interleave_to_sequence_order(hidden_states, forward_batch)
-    ops, reason = _kda_persist_operands(lin, module.attn, forward_batch, int(x.shape[0]))
+    ops, reason = _kda_persist_operands(
+        lin, module.attn, forward_batch, int(x.shape[0])
+    )
     if reason is None and not x.is_contiguous():
         reason = "persist:x_not_contiguous"
-    if reason is None and torch.cuda.is_current_stream_capturing() and not kp.ready(int(x.shape[0])):
+    if (
+        reason is None
+        and torch.cuda.is_current_stream_capturing()
+        and not kp.ready(int(x.shape[0]))
+    ):
         reason = "persist:kernel_not_built_before_capture"
     if reason is not None:
         _log_handback_once("kda_persist", reason)
@@ -1007,40 +1024,62 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
 # graph, also runs the separate-kernel path on the same inputs (rings and conv window restored in between) and
 # accumulates on the device, per layer: [calls, sum y_rel, max y_rel, max rawv_rel, max rawk_rel, max g_rel,
 # max beta_rel, max cwin_rel, nan count]. The served result is the persistent one; eager forwards log the table.
-_KDA_PERSIST_GCHECK = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_GRAPH_CHECK", "0").strip() not in ("", "0")
+_KDA_PERSIST_GCHECK = os.environ.get(
+    "SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_GRAPH_CHECK", "0"
+).strip() not in ("", "0")
 _KDA_GCHECK_STATS: dict[int, Any] = {}
 _KDA_GCHECK_LAST = [0.0]
 _KDA_GCHECK_THREAD: list = []
 
 
-def _kda_persist_gcheck(module: Any, kp: Any, x: torch.Tensor, ops: dict, forward_batch: Any) -> torch.Tensor:
+def _kda_persist_gcheck(
+    module: Any, kp: Any, x: torch.Tensor, ops: dict, forward_batch: Any
+) -> torch.Tensor:
     router = _KDA_ROUTERS.get(id(module))
     T = int(x.shape[0])
     rawv, rawk, rg, rb = ops["rings"]
     rr = ops["ring_rows"].long().clamp(min=0)[:1]
     sr = ops["scratch_rows"].long().clamp(min=0)[:1]
     cw = ops["conv_window"]
-    saved = [t.index_select(0, rr) for t in (rawv, rawk, rg, rb)] + [cw.index_select(0, sr)]
+    saved = [t.index_select(0, rr) for t in (rawv, rawk, rg, rb)] + [
+        cw.index_select(0, sr)
+    ]
     fused = module.fused_qkvbfg_a_proj(x)
     mixed, beta, fg = torch.split(fused, module.split_sizes, dim=-1)
     on, _ = router.forward_verify(
-        mixed_qkv=mixed, f_a=fg[:, : module.head_dim], g_a=fg[:, module.head_dim :], beta=beta,
-        conv_state=ops["conv_state"], ssm_state=ops["ssm_state"], state_slots=ops["state_slots"],
-        scratch_rows=ops["scratch_rows"], conv_window=cw, rings=ops["rings"], cu_seqlens=lin_qsl(forward_batch),
-        query_width=T, ring_rows=ops["ring_rows"], fold_gate_proj=router.executor.g_b_weight is not None,
+        mixed_qkv=mixed,
+        f_a=fg[:, : module.head_dim],
+        g_a=fg[:, module.head_dim :],
+        beta=beta,
+        conv_state=ops["conv_state"],
+        ssm_state=ops["ssm_state"],
+        state_slots=ops["state_slots"],
+        scratch_rows=ops["scratch_rows"],
+        conv_window=cw,
+        rings=ops["rings"],
+        cu_seqlens=lin_qsl(forward_batch),
+        query_width=T,
+        ring_rows=ops["ring_rows"],
+        fold_gate_proj=router.executor.g_b_weight is not None,
     )
     y_ref = module.o_proj(on)[0]
-    ref = [t.index_select(0, rr)[:, :, :T] for t in (rawv, rawk, rg, rb)] + [cw.index_select(0, sr)[:, :T]]
+    ref = [t.index_select(0, rr)[:, :, :T] for t in (rawv, rawk, rg, rb)] + [
+        cw.index_select(0, sr)[:, :T]
+    ]
     for t, sv in zip((rawv, rawk, rg, rb), saved[:4]):
         t.index_copy_(0, rr, sv)
     cw.index_copy_(0, sr, saved[4])
     y = kp.run(x, **ops)
-    got = [t.index_select(0, rr)[:, :, :T] for t in (rawv, rawk, rg, rb)] + [cw.index_select(0, sr)[:, :T]]
+    got = [t.index_select(0, rr)[:, :, :T] for t in (rawv, rawk, rg, rb)] + [
+        cw.index_select(0, sr)[:, :T]
+    ]
     st = _KDA_GCHECK_STATS.get(id(module))
     if st is None and torch.cuda.is_current_stream_capturing():
         return y  # the stats buffer must exist before capture (a captured zero-fill would reset it every replay)
     if st is None:
-        st = _KDA_GCHECK_STATS[id(module)] = torch.zeros(9, dtype=torch.float64, device=x.device)
+        st = _KDA_GCHECK_STATS[id(module)] = torch.zeros(
+            9, dtype=torch.float64, device=x.device
+        )
         _kda_gcheck_start_reporter(x.device)
 
     def rel(a_, b_):
@@ -1061,12 +1100,16 @@ def _kda_persist_gcheck(module: Any, kp: Any, x: torch.Tensor, ops: dict, forwar
 # the CUDA graph, first runs a second persistent build with <defs> (e.g. the served S4) on the same live inputs,
 # restores the rings and the conv window, then runs the served build, and counts on the device, per layer:
 # [calls, calls with any bitwise difference, differing elements] over Y, the 4 ring rows and the conv window.
-_KDA_PERSIST_BCHECK = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_BITWISE_CHECK", "").strip()
+_KDA_PERSIST_BCHECK = os.environ.get(
+    "SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_BITWISE_CHECK", ""
+).strip()
 _KDA_BCHECK_REF: dict[int, Any] = {}
 _KDA_BCHECK_STATS: dict[int, Any] = {}
 
 
-def _kda_persist_bcheck(module: Any, kp: Any, x: torch.Tensor, ops: dict) -> torch.Tensor:
+def _kda_persist_bcheck(
+    module: Any, kp: Any, x: torch.Tensor, ops: dict
+) -> torch.Tensor:
     ref = _KDA_BCHECK_REF.get(id(module))
     if ref is None:
         return kp.run(x, **ops)
@@ -1075,19 +1118,27 @@ def _kda_persist_bcheck(module: Any, kp: Any, x: torch.Tensor, ops: dict) -> tor
     rr = ops["ring_rows"].long().clamp(min=0)[:1]
     sr = ops["scratch_rows"].long().clamp(min=0)[:1]
     cw = ops["conv_window"]
-    saved = [t.index_select(0, rr) for t in (rawv, rawk, rg, rb)] + [cw.index_select(0, sr)]
+    saved = [t.index_select(0, rr) for t in (rawv, rawk, rg, rb)] + [
+        cw.index_select(0, sr)
+    ]
     y_ref = ref.run(x, **ops)
-    want = [t.index_select(0, rr)[:, :, :T] for t in (rawv, rawk, rg, rb)] + [cw.index_select(0, sr)[:, :T]]
+    want = [t.index_select(0, rr)[:, :, :T] for t in (rawv, rawk, rg, rb)] + [
+        cw.index_select(0, sr)[:, :T]
+    ]
     for t, sv in zip((rawv, rawk, rg, rb), saved[:4]):
         t.index_copy_(0, rr, sv)
     cw.index_copy_(0, sr, saved[4])
     y = kp.run(x, **ops)
-    got = [t.index_select(0, rr)[:, :, :T] for t in (rawv, rawk, rg, rb)] + [cw.index_select(0, sr)[:, :T]]
+    got = [t.index_select(0, rr)[:, :, :T] for t in (rawv, rawk, rg, rb)] + [
+        cw.index_select(0, sr)[:, :T]
+    ]
     st = _KDA_BCHECK_STATS.get(id(module))
     if st is None and torch.cuda.is_current_stream_capturing():
         return y
     if st is None:
-        st = _KDA_BCHECK_STATS[id(module)] = torch.zeros(3, dtype=torch.float64, device=x.device)
+        st = _KDA_BCHECK_STATS[id(module)] = torch.zeros(
+            3, dtype=torch.float64, device=x.device
+        )
         _kda_gcheck_start_reporter(x.device)
 
     def bits(t):
@@ -1109,9 +1160,16 @@ def _kda_bcheck_report() -> None:
     n = tab[:, 0]
     if float(n.sum()) == 0:
         return
-    logger.info("NVIDIA megakernel: kda_persist bitwise check (vs %s) %d layers calls %d..%d | calls with a bitwise "
-                "difference %d | differing elements %d", _KDA_PERSIST_BCHECK, tab.shape[0], int(n.min()), int(n.max()),
-                int(tab[:, 1].sum()), int(tab[:, 2].sum()))
+    logger.info(
+        "NVIDIA megakernel: kda_persist bitwise check (vs %s) %d layers calls %d..%d | calls with a bitwise "
+        "difference %d | differing elements %d",
+        _KDA_PERSIST_BCHECK,
+        tab.shape[0],
+        int(n.min()),
+        int(n.max()),
+        int(tab[:, 1].sum()),
+        int(tab[:, 2].sum()),
+    )
 
 
 def _kda_gcheck_start_reporter(device: torch.device) -> None:
@@ -1142,7 +1200,9 @@ def _kda_gcheck_start_reporter(device: torch.device) -> None:
 def _kda_gcheck_report(force: bool = False) -> None:
     import time as _time
 
-    if not _KDA_GCHECK_STATS or (not force and _time.time() - _KDA_GCHECK_LAST[0] < 20.0):
+    if not _KDA_GCHECK_STATS or (
+        not force and _time.time() - _KDA_GCHECK_LAST[0] < 20.0
+    ):
         return
     if not force:
         _KDA_GCHECK_LAST[0] = _time.time()
@@ -1153,34 +1213,71 @@ def _kda_gcheck_report(force: bool = False) -> None:
     logger.info(
         "NVIDIA megakernel: kda_persist gcheck %d layers calls %d..%d y_rel mean %.3g max %.3g | max rel rawv %.3g "
         "rawk %.3g g %.3g beta %.3g cwin %.3g | nan %d",
-        tab.shape[0], int(n.min()), int(n.max()), float(tab[:, 1].sum() / n.sum()), float(tab[:, 2].max()),
-        float(tab[:, 3].max()), float(tab[:, 4].max()), float(tab[:, 5].max()), float(tab[:, 6].max()),
-        float(tab[:, 7].max()), int(tab[:, 8].sum()),
+        tab.shape[0],
+        int(n.min()),
+        int(n.max()),
+        float(tab[:, 1].sum() / n.sum()),
+        float(tab[:, 2].max()),
+        float(tab[:, 3].max()),
+        float(tab[:, 4].max()),
+        float(tab[:, 5].max()),
+        float(tab[:, 6].max()),
+        float(tab[:, 7].max()),
+        int(tab[:, 8].sum()),
     )
 
 
-def _kda_persist_check(module: Any, kp: Any, x: torch.Tensor, ops: dict, forward_batch: Any) -> None:
+def _kda_persist_check(
+    module: Any, kp: Any, x: torch.Tensor, ops: dict, forward_batch: Any
+) -> None:
     """Eager A/B on the served inputs: separate-kernel path (FlashInfer/cuBLAS qkvbfg, LMK2 cluster verify,
     o_proj) vs the persistent kernel; restores the rings and the conv window between the two."""
     router = _KDA_ROUTERS.get(id(module))
     T = int(x.shape[0])
     rawv, rawk, rg, rb = ops["rings"]
-    rr = int(ops["ring_rows"][0]); sr = int(ops["scratch_rows"][0])
+    rr = int(ops["ring_rows"][0])
+    sr = int(ops["scratch_rows"][0])
     cw = ops["conv_window"]
-    saved = (rawv[rr].clone(), rawk[rr].clone(), rg[rr].clone(), rb[rr].clone(), cw[sr].clone())
+    saved = (
+        rawv[rr].clone(),
+        rawk[rr].clone(),
+        rg[rr].clone(),
+        rb[rr].clone(),
+        cw[sr].clone(),
+    )
     fused = module.fused_qkvbfg_a_proj(x)
     mixed, beta, fg = torch.split(fused, module.split_sizes, dim=-1)
     f_a = fg[:, : module.head_dim]
     g_a = fg[:, module.head_dim :]
     on, _ = router.forward_verify(
-        mixed_qkv=mixed, f_a=f_a, g_a=g_a, beta=beta, conv_state=ops["conv_state"], ssm_state=ops["ssm_state"],
-        state_slots=ops["state_slots"], scratch_rows=ops["scratch_rows"], conv_window=cw, rings=ops["rings"],
-        cu_seqlens=lin_qsl(forward_batch), query_width=T, ring_rows=ops["ring_rows"],
+        mixed_qkv=mixed,
+        f_a=f_a,
+        g_a=g_a,
+        beta=beta,
+        conv_state=ops["conv_state"],
+        ssm_state=ops["ssm_state"],
+        state_slots=ops["state_slots"],
+        scratch_rows=ops["scratch_rows"],
+        conv_window=cw,
+        rings=ops["rings"],
+        cu_seqlens=lin_qsl(forward_batch),
+        query_width=T,
+        ring_rows=ops["ring_rows"],
         fold_gate_proj=router.executor.g_b_weight is not None,
     )
     y_ref = module.o_proj(on)[0].clone()
-    ref = (rawv[rr, :, :T].clone(), rawk[rr, :, :T].clone(), rg[rr, :, :T].clone(), rb[rr, :, :T].clone(), cw[sr, :T].clone())
-    rawv[rr].copy_(saved[0]); rawk[rr].copy_(saved[1]); rg[rr].copy_(saved[2]); rb[rr].copy_(saved[3]); cw[sr].copy_(saved[4])
+    ref = (
+        rawv[rr, :, :T].clone(),
+        rawk[rr, :, :T].clone(),
+        rg[rr, :, :T].clone(),
+        rb[rr, :, :T].clone(),
+        cw[sr, :T].clone(),
+    )
+    rawv[rr].copy_(saved[0])
+    rawk[rr].copy_(saved[1])
+    rg[rr].copy_(saved[2])
+    rb[rr].copy_(saved[3])
+    cw[sr].copy_(saved[4])
     y = kp.run(x, **ops).clone()
     got = (rawv[rr, :, :T], rawk[rr, :, :T], rg[rr, :, :T], rb[rr, :, :T], cw[sr, :T])
 
@@ -1188,13 +1285,24 @@ def _kda_persist_check(module: Any, kp: Any, x: torch.Tensor, ops: dict, forward
         a_, b_ = a_.double(), b_.double()
         return float((a_ - b_).norm() / max(float(b_.norm()), 1e-30))
 
-    stats = dict(y_rel=rel(y, y_ref), y_maxabs=float((y.float() - y_ref.float()).abs().max()),
-                 y_absmax=float(y_ref.float().abs().max()), on_rel=rel(kp.On[:T], on),
-                 nan=bool(torch.isnan(y.float()).any()))
+    stats = dict(
+        y_rel=rel(y, y_ref),
+        y_maxabs=float((y.float() - y_ref.float()).abs().max()),
+        y_absmax=float(y_ref.float().abs().max()),
+        on_rel=rel(kp.On[:T], on),
+        nan=bool(torch.isnan(y.float()).any()),
+    )
     for name, g_, r_ in zip(("rawv", "rawk", "g", "beta", "cwin"), got, ref):
         stats[name + "_rel"] = rel(g_, r_)
-    logger.info("NVIDIA megakernel: kda_persist check layer %s T=%d %s",
-                getattr(module, "layer_idx", "?"), T, " ".join(f"{k}={v:.3g}" if isinstance(v, float) else f"{k}={v}" for k, v in stats.items()))
+    logger.info(
+        "NVIDIA megakernel: kda_persist check layer %s T=%d %s",
+        getattr(module, "layer_idx", "?"),
+        T,
+        " ".join(
+            f"{k}={v:.3g}" if isinstance(v, float) else f"{k}={v}"
+            for k, v in stats.items()
+        ),
+    )
 
 
 def _kda_linear_backend(forward_batch: Any):

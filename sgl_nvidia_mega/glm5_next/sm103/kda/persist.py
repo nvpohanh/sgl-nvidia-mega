@@ -1358,7 +1358,16 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 
 
 def stream_smem(stages: int, tokens: int) -> int:
-    return stages * 16 * (KC * 2 + 16) + 2 * 8 * 16 * 8 * 4 + tokens * (HID + 8) * 2 + 16 * stages + 8 * NKC + 16 + 16 * 8 * 4 + 64
+    return (
+        stages * 16 * (KC * 2 + 16)
+        + 2 * 8 * 16 * 8 * 4
+        + tokens * (HID + 8) * 2
+        + 16 * stages
+        + 8 * NKC
+        + 16
+        + 16 * 8 * 4
+        + 64
+    )
 
 
 def ncore_of(defs, heads: int = 16) -> int:
@@ -1409,8 +1418,18 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
         raise ValueError(f"smem {smem}")
     major, minor = torch.cuda.get_device_capability(device_index)
     tag = "".join("_" + d.lower() for d in flags)
-    opts = ("-std=c++17", f"-DSTAGES={stages}", f"-DNH={heads}", f"-DTT={tokens}") + tuple(f"-D{d}" for d in flags)
-    cubin = jit.compile_source(SOURCE, f"glm5_next_kda_persist_h{heads}_t{tokens}_s{stages}{tag}", f"sm_{major}{minor}a", opts)
+    opts = (
+        "-std=c++17",
+        f"-DSTAGES={stages}",
+        f"-DNH={heads}",
+        f"-DTT={tokens}",
+    ) + tuple(f"-D{d}" for d in flags)
+    cubin = jit.compile_source(
+        SOURCE,
+        f"glm5_next_kda_persist_h{heads}_t{tokens}_s{stages}{tag}",
+        f"sm_{major}{minor}a",
+        opts,
+    )
     return jit.load(cubin, "kda_persist", (THREADS, 1, 1), smem)
 
 
@@ -1424,7 +1443,9 @@ def check_build_options(heads: int, flags) -> None:
         if not {"PB", "GOFF"} <= f:
             raise ValueError("PAIR needs PB and GOFF")
         if f & {"C32", "NOTICKET", "ASYNCEPI", "DYNT"} or heads not in (8, 16):
-            raise ValueError("PAIR supports 8 or 16 local heads without C32 / NOTICKET / ASYNCEPI / DYNT")
+            raise ValueError(
+                "PAIR supports 8 or 16 local heads without C32 / NOTICKET / ASYNCEPI / DYNT"
+            )
 
 
 @functools.lru_cache(maxsize=None)
@@ -1445,29 +1466,68 @@ def pair_grid(device_index: int, heads: int, tokens: int, defs: tuple) -> int:
         at.value.clusterDim.x, at.value.clusterDim.y, at.value.clusterDim.z = 2, 1, 1
         cfg.attrs = [at]
         cfg.numAttrs = 1
-        (n,) = jit.check(cu.cuOccupancyMaxActiveClusters(k.function, cfg), "cuOccupancyMaxActiveClusters")
+        (n,) = jit.check(
+            cu.cuOccupancyMaxActiveClusters(k.function, cfg),
+            "cuOccupancyMaxActiveClusters",
+        )
         n = int(n)
     except Exception as e:  # noqa: BLE001
-        logger.warning("persistent KDA PAIR: max active clusters query failed (%r); assuming %d", e, sms // 2)
+        logger.warning(
+            "persistent KDA PAIR: max active clusters query failed (%r); assuming %d",
+            e,
+            sms // 2,
+        )
         n = sms // 2
     return 2 * min(n, sms // 2)
 
 
 class _ArgStruct(ctypes.Structure):
     _fields_ = [
-        ("W", ctypes.c_void_p), ("X", ctypes.c_void_p), ("Wfb", ctypes.c_void_p), ("Wgb", ctypes.c_void_p),
-        ("convw", ctypes.c_void_p), ("cst", ctypes.c_void_p),
-        ("cs_slot", ctypes.c_int64), ("cs_ch", ctypes.c_int64), ("cs_t", ctypes.c_int64),
-        ("alog", ctypes.c_void_p), ("dtb", ctypes.c_void_p), ("normw", ctypes.c_void_p),
-        ("state", ctypes.c_void_p), ("st_slot", ctypes.c_int64), ("Wo", ctypes.c_void_p),
-        ("slots", ctypes.c_void_p), ("srows", ctypes.c_void_p), ("rrows", ctypes.c_void_p),
-        ("cwin", ctypes.c_void_p), ("cw_row", ctypes.c_int64), ("cw_t", ctypes.c_int64), ("cw_ch", ctypes.c_int64), ("cw_i", ctypes.c_int64),
-        ("rawv", ctypes.c_void_p), ("rv_row", ctypes.c_int64), ("rv_h", ctypes.c_int64), ("rv_t", ctypes.c_int64),
-        ("rawk", ctypes.c_void_p), ("rk_row", ctypes.c_int64), ("rk_h", ctypes.c_int64), ("rk_t", ctypes.c_int64),
-        ("ringg", ctypes.c_void_p), ("rg_row", ctypes.c_int64), ("rg_h", ctypes.c_int64), ("rg_t", ctypes.c_int64),
-        ("ringb", ctypes.c_void_p), ("rb_row", ctypes.c_int64), ("rb_h", ctypes.c_int64), ("rb_t", ctypes.c_int64),
-        ("lower_bound", ctypes.c_float), ("eps", ctypes.c_float),
-        ("P", ctypes.c_void_p), ("On", ctypes.c_void_p), ("Y", ctypes.c_void_p), ("ctl", ctypes.c_void_p),
+        ("W", ctypes.c_void_p),
+        ("X", ctypes.c_void_p),
+        ("Wfb", ctypes.c_void_p),
+        ("Wgb", ctypes.c_void_p),
+        ("convw", ctypes.c_void_p),
+        ("cst", ctypes.c_void_p),
+        ("cs_slot", ctypes.c_int64),
+        ("cs_ch", ctypes.c_int64),
+        ("cs_t", ctypes.c_int64),
+        ("alog", ctypes.c_void_p),
+        ("dtb", ctypes.c_void_p),
+        ("normw", ctypes.c_void_p),
+        ("state", ctypes.c_void_p),
+        ("st_slot", ctypes.c_int64),
+        ("Wo", ctypes.c_void_p),
+        ("slots", ctypes.c_void_p),
+        ("srows", ctypes.c_void_p),
+        ("rrows", ctypes.c_void_p),
+        ("cwin", ctypes.c_void_p),
+        ("cw_row", ctypes.c_int64),
+        ("cw_t", ctypes.c_int64),
+        ("cw_ch", ctypes.c_int64),
+        ("cw_i", ctypes.c_int64),
+        ("rawv", ctypes.c_void_p),
+        ("rv_row", ctypes.c_int64),
+        ("rv_h", ctypes.c_int64),
+        ("rv_t", ctypes.c_int64),
+        ("rawk", ctypes.c_void_p),
+        ("rk_row", ctypes.c_int64),
+        ("rk_h", ctypes.c_int64),
+        ("rk_t", ctypes.c_int64),
+        ("ringg", ctypes.c_void_p),
+        ("rg_row", ctypes.c_int64),
+        ("rg_h", ctypes.c_int64),
+        ("rg_t", ctypes.c_int64),
+        ("ringb", ctypes.c_void_p),
+        ("rb_row", ctypes.c_int64),
+        ("rb_h", ctypes.c_int64),
+        ("rb_t", ctypes.c_int64),
+        ("lower_bound", ctypes.c_float),
+        ("eps", ctypes.c_float),
+        ("P", ctypes.c_void_p),
+        ("On", ctypes.c_void_p),
+        ("Y", ctypes.c_void_p),
+        ("ctl", ctypes.c_void_p),
         ("NS", ctypes.c_int32),
     ]
 
@@ -1483,14 +1543,14 @@ class KdaPersistLayer:
     def __init__(
         self,
         *,
-        qkvbfg_weight: torch.Tensor,   # [3*D + H + 256, 4096] bf16
-        f_b_weight: torch.Tensor,      # [D, 128] bf16
-        g_b_weight: torch.Tensor,      # [D, 128] bf16
-        conv_weight: torch.Tensor,     # [3*D, 1, 4] or [3*D, 4] fp32
-        a_log: torch.Tensor,           # H fp32
-        dt_bias: torch.Tensor,         # [D] fp32
-        norm_weight: torch.Tensor,     # [128]
-        o_proj_weight: torch.Tensor,   # [4096, D] bf16
+        qkvbfg_weight: torch.Tensor,  # [3*D + H + 256, 4096] bf16
+        f_b_weight: torch.Tensor,  # [D, 128] bf16
+        g_b_weight: torch.Tensor,  # [D, 128] bf16
+        conv_weight: torch.Tensor,  # [3*D, 1, 4] or [3*D, 4] fp32
+        a_log: torch.Tensor,  # H fp32
+        dt_bias: torch.Tensor,  # [D] fp32
+        norm_weight: torch.Tensor,  # [128]
+        o_proj_weight: torch.Tensor,  # [4096, D] bf16
         lower_bound: float = -5.0,
         eps: float = 1e-5,
         defs: Optional[tuple] = None,
@@ -1499,11 +1559,19 @@ class KdaPersistLayer:
         self.heads = H = int(a_log.numel())
         D = self.dim = H * 128
         if H not in SUPPORTED_HEADS:
-            raise ValueError(f"persistent KDA supports local heads {SUPPORTED_HEADS}, got {H}")
+            raise ValueError(
+                f"persistent KDA supports local heads {SUPPORTED_HEADS}, got {H}"
+            )
         dev = self.device = dt_bias.device
         self.W = qkvbfg_weight.detach()
-        if self.W.shape != (3 * D + H + 256, HID) or self.W.dtype != torch.bfloat16 or not self.W.is_contiguous():
-            raise ValueError(f"qkvbfg weight {self.W.dtype}{tuple(self.W.shape)} contiguous={self.W.is_contiguous()}")
+        if (
+            self.W.shape != (3 * D + H + 256, HID)
+            or self.W.dtype != torch.bfloat16
+            or not self.W.is_contiguous()
+        ):
+            raise ValueError(
+                f"qkvbfg weight {self.W.dtype}{tuple(self.W.shape)} contiguous={self.W.is_contiguous()}"
+            )
         self.Wfb = f_b_weight.detach().contiguous()
         self.Wgb = g_b_weight.detach().contiguous()
         cw = conv_weight.detach()
@@ -1512,9 +1580,17 @@ class KdaPersistLayer:
         self.dtb = dt_bias.detach().reshape(-1).float().contiguous()
         self.normw = norm_weight.detach().float().contiguous()
         self.Wo = o_proj_weight.detach()
-        if self.Wo.shape != (HID, D) or self.Wo.dtype != torch.bfloat16 or not self.Wo.is_contiguous():
+        if (
+            self.Wo.shape != (HID, D)
+            or self.Wo.dtype != torch.bfloat16
+            or not self.Wo.is_contiguous()
+        ):
             raise ValueError(f"o_proj weight {self.Wo.dtype}{tuple(self.Wo.shape)}")
-        for t, shape in ((self.Wfb, (D, 128)), (self.Wgb, (D, 128)), (self.convw, (3 * D, 4))):
+        for t, shape in (
+            (self.Wfb, (D, 128)),
+            (self.Wgb, (D, 128)),
+            (self.convw, (3 * D, 4)),
+        ):
             if tuple(t.shape) != shape:
                 raise ValueError(f"operand shape {tuple(t.shape)} != {shape}")
         self.lower_bound, self.eps = float(lower_bound), float(eps)
@@ -1528,7 +1604,12 @@ class KdaPersistLayer:
         self.sms = torch.cuda.get_device_properties(dev).multi_processor_count
         self.grid = self.sms
         if self.pair:
-            self.grid = pair_grid(dev.index if dev.index is not None else torch.cuda.current_device(), H, 6, self.defs)
+            self.grid = pair_grid(
+                dev.index if dev.index is not None else torch.cuda.current_device(),
+                H,
+                6,
+                self.defs,
+            )
         self.ns = self.grid - ncore_of(flags, H)
         if self.ns * 3 < HID // 16:
             raise ValueError("too few stream CTAs for the o_proj tiles")
@@ -1537,7 +1618,9 @@ class KdaPersistLayer:
         self.ctl = torch.zeros(64, device=dev, dtype=torch.int32)
         if self.lon:
             # 3 generation buffers, all sentinel (0xFFFF) at start; the kernel clears buffer (gen+1)%3 as it goes
-            self.On3 = torch.full((3, 6, D), -1, device=dev, dtype=torch.int16).view(torch.bfloat16)
+            self.On3 = torch.full((3, 6, D), -1, device=dev, dtype=torch.int16).view(
+                torch.bfloat16
+            )
         else:
             self._on = torch.zeros(6, D, device=dev, dtype=torch.bfloat16)
         self.Y = torch.zeros(6, HID, device=dev, dtype=torch.bfloat16)
@@ -1545,9 +1628,19 @@ class KdaPersistLayer:
 
     def clone_with_defs(self, defs: tuple) -> KdaPersistLayer:
         """The same layer's weights in another build (own scratch): the reference of the in-server bitwise check."""
-        return KdaPersistLayer(qkvbfg_weight=self.W, f_b_weight=self.Wfb, g_b_weight=self.Wgb, conv_weight=self.convw,
-                               a_log=self.alog, dt_bias=self.dtb, norm_weight=self.normw, o_proj_weight=self.Wo,
-                               lower_bound=self.lower_bound, eps=self.eps, defs=defs)
+        return KdaPersistLayer(
+            qkvbfg_weight=self.W,
+            f_b_weight=self.Wfb,
+            g_b_weight=self.Wgb,
+            conv_weight=self.convw,
+            a_log=self.alog,
+            dt_bias=self.dtb,
+            norm_weight=self.normw,
+            o_proj_weight=self.Wo,
+            lower_bound=self.lower_bound,
+            eps=self.eps,
+            defs=defs,
+        )
 
     @property
     def On(self) -> torch.Tensor:
@@ -1567,13 +1660,13 @@ class KdaPersistLayer:
         self,
         x: torch.Tensor,
         *,
-        conv_state: torch.Tensor,     # conv[0] of the layer cache (the served kernel's transpose(-1,-2) view is taken here)
-        ssm_state: torch.Tensor,      # [S, H, 128, 128] fp32
-        state_slots: torch.Tensor,    # [>=1] int32
-        scratch_rows: torch.Tensor,   # [>=1] int32
-        ring_rows: torch.Tensor,      # [>=1] int32
-        conv_window: torch.Tensor,    # intermediate_conv_window[0] (transpose(-1,-2) view taken here)
-        rings: tuple,                 # (rawv, rawk, g, beta)
+        conv_state: torch.Tensor,  # conv[0] of the layer cache (the served kernel's transpose(-1,-2) view is taken here)
+        ssm_state: torch.Tensor,  # [S, H, 128, 128] fp32
+        state_slots: torch.Tensor,  # [>=1] int32
+        scratch_rows: torch.Tensor,  # [>=1] int32
+        ring_rows: torch.Tensor,  # [>=1] int32
+        conv_window: torch.Tensor,  # intermediate_conv_window[0] (transpose(-1,-2) view taken here)
+        rings: tuple,  # (rawv, rawk, g, beta)
         stream: Optional[int] = None,
     ) -> torch.Tensor:
         from sgl_nvidia_mega.common import jit
@@ -1600,19 +1693,56 @@ class KdaPersistLayer:
         s.cs_slot, s.cs_ch, s.cs_t = cs.stride(0), cs.stride(1), cs.stride(2)
         s.alog, s.dtb, s.normw = _ptr(self.alog), _ptr(self.dtb), _ptr(self.normw)
         s.state, s.st_slot, s.Wo = _ptr(st), st.stride(0), _ptr(self.Wo)
-        s.slots, s.srows, s.rrows = _ptr(state_slots), _ptr(scratch_rows), _ptr(ring_rows)
-        s.cwin, s.cw_row, s.cw_t, s.cw_ch, s.cw_i = _ptr(cwv), cwv.stride(0), cwv.stride(1), cwv.stride(2), cwv.stride(3)
-        s.rawv, s.rv_row, s.rv_h, s.rv_t = _ptr(rawv), rawv.stride(0), rawv.stride(1), rawv.stride(2)
-        s.rawk, s.rk_row, s.rk_h, s.rk_t = _ptr(rawk), rawk.stride(0), rawk.stride(1), rawk.stride(2)
-        s.ringg, s.rg_row, s.rg_h, s.rg_t = _ptr(rg), rg.stride(0), rg.stride(1), rg.stride(2)
-        s.ringb, s.rb_row, s.rb_h, s.rb_t = _ptr(rb), rb.stride(0), rb.stride(1), rb.stride(2)
+        s.slots, s.srows, s.rrows = (
+            _ptr(state_slots),
+            _ptr(scratch_rows),
+            _ptr(ring_rows),
+        )
+        s.cwin, s.cw_row, s.cw_t, s.cw_ch, s.cw_i = (
+            _ptr(cwv),
+            cwv.stride(0),
+            cwv.stride(1),
+            cwv.stride(2),
+            cwv.stride(3),
+        )
+        s.rawv, s.rv_row, s.rv_h, s.rv_t = (
+            _ptr(rawv),
+            rawv.stride(0),
+            rawv.stride(1),
+            rawv.stride(2),
+        )
+        s.rawk, s.rk_row, s.rk_h, s.rk_t = (
+            _ptr(rawk),
+            rawk.stride(0),
+            rawk.stride(1),
+            rawk.stride(2),
+        )
+        s.ringg, s.rg_row, s.rg_h, s.rg_t = (
+            _ptr(rg),
+            rg.stride(0),
+            rg.stride(1),
+            rg.stride(2),
+        )
+        s.ringb, s.rb_row, s.rb_h, s.rb_t = (
+            _ptr(rb),
+            rb.stride(0),
+            rb.stride(1),
+            rb.stride(2),
+        )
         s.lower_bound, s.eps = self.lower_bound, self.eps
-        s.P, s.On, s.Y, s.ctl = _ptr(self.P), _ptr(self.On3 if self.lon else self._on), _ptr(self.Y), _ptr(self.ctl)
+        s.P, s.On, s.Y, s.ctl = (
+            _ptr(self.P),
+            _ptr(self.On3 if self.lon else self._on),
+            _ptr(self.Y),
+            _ptr(self.ctl),
+        )
         s.NS = self.ns
         if stream is None:
             stream = torch.cuda.current_stream().cuda_stream
         # PAIR: the grid is sized on the T=6 build; T=5 needs less shared memory, so at least as many clusters fit
-        jit.launch(k, (self.grid, 1, 1), [s], stream, cluster=(2, 1, 1) if self.pair else None)
+        jit.launch(
+            k, (self.grid, 1, 1), [s], stream, cluster=(2, 1, 1) if self.pair else None
+        )
         return self.Y[:T]
 
 
@@ -1646,7 +1776,9 @@ def build_for_layer(linear_attn_module, router) -> Optional[KdaPersistLayer]:
             eps=router.eps,
         )
     except ValueError as e:
-        logger.warning("persistent KDA not built for layer %s: %s", getattr(m, "layer_idx", "?"), e)
+        logger.warning(
+            "persistent KDA not built for layer %s: %s", getattr(m, "layer_idx", "?"), e
+        )
         return None
 
 
