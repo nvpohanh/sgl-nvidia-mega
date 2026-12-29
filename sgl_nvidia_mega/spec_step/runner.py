@@ -144,7 +144,21 @@ SGLANG_READS = {
         "attn_backend_list",
     ),
     "srt/sampling/grammar_mask.py": ("_generate_token_bitmask",),
-    "kernels/ops/memory/small_copy.py": ("try_small_copy",),
+    "kernels/ops/memory/small_copy.py": (
+        "try_small_copy",
+        "try_small_copy_with_host_ints",
+        "write_host_ints",
+    ),
+    "srt/managers/overlap_utils.py": (
+        "seq_lens_only_publish",
+        "record_publish",
+        "new_seq_lens_buf",
+    ),
+    "srt/mem_cache/kv/track_slots.py": (
+        "defer_track_slot_gather",
+        "DeferredTrackSlotGather",
+        "run",
+    ),
 }
 
 if TYPE_CHECKING:
@@ -509,6 +523,21 @@ def _holders(batch: ScheduleBatch) -> Dict[str, Any]:
     }
 
 
+def _commit_output_ring(*args) -> bool:
+    from sgl_nvidia_mega.spec_step.ops import commit_output_ring
+
+    return commit_output_ring(*args)
+
+
+def _prelude_track_gather_wanted() -> bool:
+    # The gather rides on the fused prelude, which needs the host-int writes.
+    return (
+        switches.enabled(switches.STEP_GRAPH_PRELUDE_TRACK_SLOT_GATHER)
+        and switches.enabled(switches.STEP_GRAPH_FUSED_PRELUDE)
+        and switches.enabled(switches.HOST_INTS_AS_KERNEL_ARGS)
+    )
+
+
 # try_small_copy's per-tensor element limit.
 _SMALL_COPY_MAX_NUMEL = 8192
 
@@ -656,6 +685,9 @@ class _StepGraph:
     sim_accept_len: Optional[torch.Tensor] = None
     sim_draw_args: Optional[Tuple[float, str, int, Optional[torch.Generator]]] = None
     grammar: Optional[_GrammarStep] = None
+    # STEP_GRAPH_PUBLISH_IN_GRAPH: the FutureMap whose seq-lens publish the graph
+    # makes (at the static req_pool_indices); its replays only record the event.
+    publish_future_map: Any = None
     num_replays: int = 0
     memory_bytes: int = 0
 
@@ -728,6 +760,9 @@ class EagleStepCudaGraphRunner:
         self._sim_slot = 0
         # SGLANG_SPEC_STEP_GRAPH_FUSED_INPUT_COPY: the one-launch input copy.
         self._small_copy = None
+        # STEP_GRAPH_PRELUDE_TRACK_SLOT_GATHER: this step's deferred track-slot
+        # gather (track_slots.DeferredTrackSlotGather), until written.
+        self._pending_track_gather = None
         self._logged_input_copy = set()
         self._stream: Optional[torch.cuda.Stream] = None
         self._sampled_broadcast_ok = True
@@ -924,19 +959,35 @@ class EagleStepCudaGraphRunner:
 
     def _try_replay(self, batch, on_publish, grammar_barrier, pp_proxy_tensors):
         self._num_steps_seen += 1
-        self._prepare_mamba_track(batch)
-        reason = self._ineligible_reason(batch, pp_proxy_tensors)
-        if reason is not None:
-            self._fallback(reason)
-            return None
-        step_tensors = _step_tensors(batch)
-        key = self._key(batch, step_tensors)
+        self._prepare_mamba_track_deferred(batch)
+        try:
+            reason = self._ineligible_reason(batch, pp_proxy_tensors)
+            if reason is not None:
+                self._run_pending_track_gather()
+                self._fallback(reason)
+                return None
+            step_tensors = _step_tensors(batch)
+            key = self._key(batch, step_tensors)
+        except BaseException:
+            self._run_pending_track_gather()
+            raise
 
         step = self._steps.get(key)
+        current = step is not None and all(
+            backend.graph_epoch == epoch for backend, epoch in step.stage_graphs
+        )
+        if not current or step.sim_accept_len is None:
+            # Only a replay's prelude writes a deferred gather; anything else
+            # (regular step, probe, capture) reads the live tensor.
+            self._run_pending_track_gather()
         if step is not None:
-            if all(
-                backend.graph_epoch == epoch for backend, epoch in step.stage_graphs
-            ):
+            if current:
+                if step.publish_future_map is not None and not self._publishes_into(
+                    step.publish_future_map, on_publish, batch
+                ):
+                    self._run_pending_track_gather()
+                    self._fallback("the step's seq-lens publish target differs")
+                    return None
                 return self._replay(step, batch, on_publish, grammar_barrier)
             self._reset("the per-stage CUDA graphs were recaptured")
 
@@ -987,6 +1038,40 @@ class EagleStepCudaGraphRunner:
         # The hooked function runs the original while the flag is unset.
         spec_utils.prepare_mamba_track_for_verify(batch)
         setattr(batch, MAMBA_TRACK_PREPARED_ATTR, True)
+
+    def _prepare_mamba_track_deferred(self, batch: ScheduleBatch) -> None:
+        """``_prepare_mamba_track``; with STEP_GRAPH_PRELUDE_TRACK_SLOT_GATHER its
+        track-slot gather is deferred, for a replay's prelude launch to write."""
+        self._pending_track_gather = None
+        if self._small_copy is None or not _prelude_track_gather_wanted():
+            self._prepare_mamba_track(batch)
+            return
+        from sglang.srt.mem_cache.kv.track_slots import defer_track_slot_gather
+
+        with defer_track_slot_gather() as deferred:
+            try:
+                self._prepare_mamba_track(batch)
+            finally:
+                self._pending_track_gather = deferred[0] if deferred else None
+
+    def _run_pending_track_gather(self) -> None:
+        pending, self._pending_track_gather = self._pending_track_gather, None
+        if pending is not None:
+            pending.run()
+
+    @staticmethod
+    def _seq_lens_publish_map(on_publish, batch):
+        """The FutureMap a captured step may publish into: ``on_publish`` only
+        writes its seq lens at ``batch.req_pool_indices`` and records the event."""
+        from sglang.srt.managers.overlap_utils import seq_lens_only_publish
+
+        target = seq_lens_only_publish(on_publish)
+        if target is None or target[1] is not batch.req_pool_indices:
+            return None
+        return target[0]
+
+    def _publishes_into(self, future_map, on_publish, batch) -> bool:
+        return self._seq_lens_publish_map(on_publish, batch) is future_map
 
     # ------------------------------------------------------- warmup probe
 
@@ -1058,7 +1143,12 @@ class EagleStepCudaGraphRunner:
         gc_was_enabled = gc.isenabled()
         gc.disable()
         try:
-            step = self._capture(batch, step_tensors, self._output_layouts.get(key))
+            publish_map = None
+            if switches.enabled(switches.STEP_GRAPH_PUBLISH_IN_GRAPH):
+                publish_map = self._seq_lens_publish_map(on_publish, batch)
+            step = self._capture(
+                batch, step_tensors, self._output_layouts.get(key), publish_map
+            )
         except Exception as e:  # noqa: BLE001 (the key runs the regular step)
             error = e
         finally:
@@ -1139,7 +1229,9 @@ class EagleStepCudaGraphRunner:
             static_copies.append(static)
         return capture_batch, names, static_copies
 
-    def _capture(self, batch, step_tensors, output_layout) -> _StepGraph:
+    def _capture(
+        self, batch, step_tensors, output_layout, publish_map=None
+    ) -> _StepGraph:
         if output_layout is None:
             raise RuntimeError("no output layout from the warm-up step")
         capture_batch, names, static_copies = self._capture_batch(batch, step_tensors)
@@ -1194,11 +1286,28 @@ class EagleStepCudaGraphRunner:
                     )
                 finally:
                     target_worker.sampling_barrier = barrier
-                ring_next_token_ids.index_copy_(
-                    0, ring_slot, result.next_token_ids[None]
-                )
-                ring_accept_lens.index_copy_(0, ring_slot, result.accept_lens[None])
-                ring_slot.add_(1).remainder_(_OUTPUT_RING_SIZE)
+                if not (
+                    switches.enabled(switches.STEP_GRAPH_RING_COMMIT_ONE_LAUNCH)
+                    and _commit_output_ring(
+                        ring_next_token_ids,
+                        ring_accept_lens,
+                        ring_slot,
+                        result.next_token_ids,
+                        result.accept_lens,
+                    )
+                ):
+                    ring_next_token_ids.index_copy_(
+                        0, ring_slot, result.next_token_ids[None]
+                    )
+                    ring_accept_lens.index_copy_(0, ring_slot, result.accept_lens[None])
+                    ring_slot.add_(1).remainder_(_OUTPUT_RING_SIZE)
+                if publish_map is not None:
+                    # The device part of the FutureMap publish, at the end of the
+                    # step as the regular step makes it, at the static indices.
+                    buf = publish_map.new_seq_lens_buf
+                    buf[capture_batch.req_pool_indices] = result.new_seq_lens.to(
+                        buf.dtype
+                    )
                 _check_host_copies()
         finally:
             self._in_worker_call = False
@@ -1238,6 +1347,7 @@ class EagleStepCudaGraphRunner:
             sim_accept_len=sim_accept_len if draw_args else None,
             sim_draw_args=draw_args[0] if draw_args else None,
             grammar=grammar,
+            publish_future_map=publish_map,
         )
 
     @staticmethod
@@ -1297,9 +1407,26 @@ class EagleStepCudaGraphRunner:
 
     # ---------------------------------------------------------------- replay
 
+    @staticmethod
+    def _draw_simulated_accept_len(step: _StepGraph) -> int:
+        from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
+
+        acc_len, method, max_len, generator = step.sim_draw_args
+        return int(
+            sample_simulated_acc_len(acc_len, method, max_len, generator=generator)
+        )
+
     def _load_simulated_accept_len(self, step: _StepGraph) -> None:
         from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 
+        if switches.enabled(switches.HOST_INTS_AS_KERNEL_ARGS):
+            # The drawn length travels as a kernel argument: one launch, no copy
+            # engine, no pinned ring. Same draw, same generator, once per replay.
+            from sglang.kernels.ops.memory.small_copy import write_host_ints
+
+            value = self._draw_simulated_accept_len(step)
+            write_host_ints((step.sim_accept_len,), ((value,),))
+            return
         if self._sim_host is None:
             self._sim_host = torch.empty(
                 _SIM_LEN_SLOTS, dtype=torch.int32, pin_memory=True
@@ -1319,15 +1446,70 @@ class EagleStepCudaGraphRunner:
         step.sim_accept_len.copy_(self._sim_host[slot : slot + 1], non_blocking=True)
         event.record()
 
+    def _fused_prelude(self, step: _StepGraph, live_inputs) -> str:
+        """STEP_GRAPH_FUSED_PRELUDE: a replay's input copy and the drawn simulated
+        length in one launch, and with STEP_GRAPH_PRELUDE_TRACK_SLOT_GATHER the
+        deferred track-slot gather too, written into the graph's static input and
+        the live tensor. One draw and the same bytes on every path; where the
+        launch does not apply, the regular input copy and length write run.
+        Returns the input-copy path taken."""
+        from sglang.kernels.ops.memory.small_copy import try_small_copy_with_host_ints
+
+        pending = self._pending_track_gather
+        value = None
+        if pending is not None:
+            at = [i for i, t in enumerate(live_inputs) if t is pending.out]
+            if len(at) == 1:
+                keep = [i for i in range(len(live_inputs)) if i != at[0]]
+                value = self._draw_simulated_accept_len(step)
+                if try_small_copy_with_host_ints(
+                    [step.static_inputs[i] for i in keep],
+                    [live_inputs[i] for i in keep],
+                    (step.sim_accept_len,),
+                    ((value,),),
+                    (
+                        pending.mapping,
+                        pending.req_pool_indices,
+                        pending.positions,
+                        (step.static_inputs[at[0]], pending.out),
+                    ),
+                ):
+                    self._pending_track_gather = None
+                    return "prelude_track_gather"
+            # The gather first, then the prelude copies its output like any input.
+            self._run_pending_track_gather()
+        if value is None:
+            value = self._draw_simulated_accept_len(step)
+        if try_small_copy_with_host_ints(
+            step.static_inputs, live_inputs, (step.sim_accept_len,), ((value,),)
+        ):
+            return "prelude"
+        from sglang.kernels.ops.memory.small_copy import write_host_ints
+
+        path = _copy_step_inputs(step.static_inputs, live_inputs, self._small_copy)
+        write_host_ints((step.sim_accept_len,), ((value,),))
+        return path
+
     def _replay(
         self, step: _StepGraph, batch, on_publish, grammar_barrier
     ) -> GenerationBatchResult:
         holders = _holders(batch)
-        path = _copy_step_inputs(
-            step.static_inputs,
-            [getattr(holders[holder], name) for holder, name in step.input_names],
-            self._small_copy,
-        )
+        live_inputs = [
+            getattr(holders[holder], name) for holder, name in step.input_names
+        ]
+        path = None
+        if (
+            step.sim_accept_len is not None
+            and self._small_copy is not None
+            and switches.enabled(switches.HOST_INTS_AS_KERNEL_ARGS)
+            and switches.enabled(switches.STEP_GRAPH_FUSED_PRELUDE)
+        ):
+            path = self._fused_prelude(step, live_inputs)
+        self._run_pending_track_gather()
+        if path is None:
+            path = _copy_step_inputs(step.static_inputs, live_inputs, self._small_copy)
+            if step.sim_accept_len is not None:
+                self._load_simulated_accept_len(step)
         if self._small_copy is not None:
             self._stats[f"{path}_input_copies"] += 1
             key = (path, len(step.static_inputs))
@@ -1338,8 +1520,6 @@ class EagleStepCudaGraphRunner:
                     path.replace("_", "-"),
                     len(step.static_inputs),
                 )
-        if step.sim_accept_len is not None:
-            self._load_simulated_accept_len(step)
 
         slot = step.num_replays % _OUTPUT_RING_SIZE
         previous = step.ring_results[slot]
@@ -1375,7 +1555,10 @@ class EagleStepCudaGraphRunner:
         result.copy_done = None
         step.ring_results[slot] = result
 
-        if on_publish is not None:
+        if step.publish_future_map is not None:
+            # The graph wrote the seq lens; the event stays on the host.
+            step.publish_future_map.record_publish()
+        elif on_publish is not None:
             on_publish(result.new_seq_lens)
         if self._draft_extend_read_ends is SharedReadEnds.UNKNOWN:
             self.draft_model_runner.shared_read_done_event = None
@@ -1414,6 +1597,10 @@ class EagleStepCudaGraphRunner:
             "fused_input_copies": self._stats["fused_input_copies"],
             "partial_input_copies": self._stats["partial_input_copies"],
             "per_tensor_input_copies": self._stats["per_tensor_input_copies"],
+            "prelude_input_copies": self._stats["prelude_input_copies"],
+            "prelude_track_gather_input_copies": self._stats[
+                "prelude_track_gather_input_copies"
+            ],
             "keys": len(self._steps),
             "fallbacks": dict(self._fallbacks),
             "step_outcomes": dict(self._outcomes),
