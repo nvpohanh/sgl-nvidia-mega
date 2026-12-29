@@ -117,7 +117,6 @@ SGLANG_READS = {
         "mamba_track_indices",
         "state_track_metadata",
     ),
-    "srt/mem_cache/kv/track_slots.py": ("StateTrackMetadata", "indices"),
     "srt/managers/utils.py": ("GenerationBatchResult",),
     "srt/server_args.py": ("ServerArgs",),
     "srt/speculative/eagle_worker_v2.py": ("EAGLEWorkerV2",),
@@ -155,10 +154,23 @@ SGLANG_READS = {
         "new_seq_lens_buf",
     ),
     "srt/mem_cache/kv/track_slots.py": (
+        "StateTrackMetadata",
+        "indices",
         "defer_track_slot_gather",
         "DeferredTrackSlotGather",
         "run",
     ),
+}
+
+# Reads that need an SGLang change not yet on main; test/unit/test_contract.py skips
+# them, naming the change, until SGLang provides them.
+SGLANG_REQUIRES = {
+    "kernels/ops/memory/small_copy.py:try_small_copy_with_host_ints": "sglang#62654",
+    "srt/managers/overlap_utils.py:seq_lens_only_publish": "sglang#62654",
+    "srt/managers/overlap_utils.py:record_publish": "sglang#62654",
+    "srt/mem_cache/kv/track_slots.py:defer_track_slot_gather": "sglang#62654",
+    "srt/mem_cache/kv/track_slots.py:DeferredTrackSlotGather": "sglang#62654",
+    "srt/mem_cache/kv/track_slots.py:run": "sglang#62654",
 }
 
 if TYPE_CHECKING:
