@@ -183,7 +183,11 @@ class KdaClusterSplit:
         # entry. owned_gates=1: with fold_gate_proj, each CTA computes the folded g_b
         # dot only for the tokens it writes (t % C == partition); others are never read.
         early, lanes, self.occupancy, cluster, evict, trigger, owned_gates = (
-            *schedule, 0, 0, 0, 0
+            *schedule,
+            0,
+            0,
+            0,
+            0,
         )[:7]
         self.owned_gates = bool(owned_gates)
         self.early = bool(early)
@@ -222,7 +226,9 @@ class KdaClusterSplit:
         # convolves, activates, normalizes token p's q/k and multicasts via DSMEM. With the folded gate
         # projection the generic prologue serves T == cluster as well (e.g. T = 8 on C = 8): the owned
         # prologue is not built with fold_gate_proj.
-        self.owned_tokens = replayssm and tokens == self.cluster and not self.fold_gate_proj
+        self.owned_tokens = (
+            replayssm and tokens == self.cluster and not self.fold_gate_proj
+        )
         assert not (self.ragged and self.owned_tokens)
         assert not (self.fold_gate_proj and self.owned_tokens)
         if self.owned_tokens and not _OWNED_LOGGED:
@@ -373,7 +379,16 @@ class KdaClusterSplit:
                 if cutlass.const_expr(self.owned_tokens):
                     betas, gates, inputs = self.owned_prologue(
                         args,
-                        (token, slot, scratch_row, partition, head, thread, lane, ring_row),
+                        (
+                            token,
+                            slot,
+                            scratch_row,
+                            partition,
+                            head,
+                            thread,
+                            lane,
+                            ring_row,
+                        ),
                         (taps, coeff, dim, qk_channel, value_channel, value_base),
                         (shared_q, shared_k, shared_v, reductions, qk_barrier),
                     )
@@ -878,7 +893,9 @@ class KdaClusterSplit:
                     row_hi = row + 8
                     if cutlass.const_expr(self.ragged):
                         row = head * 128 + self.wrap(value_base + 16 * tile + group)
-                        row_hi = head * 128 + self.wrap(value_base + 16 * tile + group + 8)
+                        row_hi = head * 128 + self.wrap(
+                            value_base + 16 * tile + group + 8
+                        )
                     for chunk in cutlass.range_constexpr(4 if wide else 8):
                         if cutlass.const_expr(wide):
                             col = 32 * chunk + 8 * quarter

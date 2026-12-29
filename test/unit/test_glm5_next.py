@@ -467,7 +467,10 @@ def test_kda_tuned_verify_schedules_are_opt_in(monkeypatch, level):
         assert (b2 == tuned_b2) == (level in ("1", "2"))
         assert (b1 == tuned_b1) == (level == "2")
         # TP8 (8 heads) never takes the TP4 table
-        assert kda_verify.select_verify_schedule(heads=8, requests=2, queries=6) != tuned_b2
+        assert (
+            kda_verify.select_verify_schedule(heads=8, requests=2, queries=6)
+            != tuned_b2
+        )
     finally:
         kda_verify._sched_overrides.cache_clear()
 
