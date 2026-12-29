@@ -245,6 +245,7 @@ TP2_SHAPES: Tuple[Entry, ...] = (
     ),
 )
 
+
 def _env_on(name: str) -> bool:
     return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes")
 

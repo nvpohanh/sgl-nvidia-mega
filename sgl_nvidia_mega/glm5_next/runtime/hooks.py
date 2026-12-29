@@ -1043,14 +1043,20 @@ def _lm_head_fi_bf16(
     tuner = _uq._flashinfer_autotuner
     if not taken:
         if tuner is not None and tuner.is_tuning_mode:
-            mm_bf16(hidden_states, weight.T, None, pdl=True, out=None, backend="cute-dsl")
+            mm_bf16(
+                hidden_states, weight.T, None, pdl=True, out=None, backend="cute-dsl"
+            )
         return None
     out_bf16 = (
         out
-        if out is not None and out.dtype == torch.bfloat16 and tuple(out.shape) == (m, n)
+        if out is not None
+        and out.dtype == torch.bfloat16
+        and tuple(out.shape) == (m, n)
         else None
     )
-    return mm_bf16(hidden_states, weight.T, None, pdl=True, out=out_bf16, backend="cute-dsl")
+    return mm_bf16(
+        hidden_states, weight.T, None, pdl=True, out=out_bf16, backend="cute-dsl"
+    )
 
 
 def _around_compute_lm_head(
