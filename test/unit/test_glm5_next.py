@@ -531,6 +531,22 @@ def test_lm_head_on_flashinfer_is_opt_in(monkeypatch):
     assert runtime_hooks._lm_head_fi_enabled()
 
 
+def test_l2_prefetch_is_opt_in_with_measured_defaults(monkeypatch):
+    for name in ("", "_MB", "_MODE", "_POINTS", "_MAX_M", "_BULK", "_ISSUER", "_CTAS"):
+        monkeypatch.delenv(runtime_hooks.L2_PREFETCH_ENV + name, raising=False)
+    monkeypatch.setattr(runtime_hooks, "_PF_STATE", {})
+    assert runtime_hooks._pf_config() is None
+    monkeypatch.setattr(runtime_hooks, "_PF_STATE", {})
+    monkeypatch.setenv(runtime_hooks.L2_PREFETCH_ENV, "1")
+    cfg = runtime_hooks._pf_config()
+    assert cfg["issuer"] == "pl2" and cfg["points"] == frozenset({"attn"})
+    assert cfg["budget"] == 26 << 20 and cfg["mode"] == "strided" and cfg["ctas"] == 0
+    monkeypatch.setattr(runtime_hooks, "_PF_STATE", {})
+    monkeypatch.setenv(runtime_hooks.L2_PREFETCH_ENV + "_ISSUER", "nope")
+    with pytest.raises(ValueError):
+        runtime_hooks._pf_config()
+
+
 def test_moe_and_mhc_constants_match_glm5_next():
     assert moe_constants.NUM_EXPERTS == 288
     assert moe_constants.HIDDEN == 4096
