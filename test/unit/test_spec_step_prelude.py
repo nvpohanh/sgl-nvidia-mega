@@ -111,7 +111,7 @@ def test_unfused_prelude_copies_then_writes_the_length(monkeypatch, draws):
     monkeypatch.setattr(
         runner_mod,
         "_copy_step_inputs",
-        lambda statics, lives, copy: draws.append("copy") or "fused",
+        lambda static_inputs, lives, copy: draws.append("copy") or "fused",
     )
     monkeypatch.setattr(
         small_copy, "write_host_ints", lambda dsts, values: draws.append(values)
