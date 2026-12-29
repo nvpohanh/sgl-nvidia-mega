@@ -310,7 +310,8 @@ def _fused_router_route_ok(moe_module: Any, hidden_states: torch.Tensor) -> bool
             return False
         _, info = topk._resolve_routing_inputs(None, None)
         if info is not None and (
-            _T.is_expert_remapping_enabled() or info.ep_dispatch_algorithm in ("fake", "lp")
+            _T.is_expert_remapping_enabled()
+            or info.ep_dispatch_algorithm in ("fake", "lp")
         ):
             return False
         if int(hidden_states.shape[0]) <= rt.fused_route_max_m:

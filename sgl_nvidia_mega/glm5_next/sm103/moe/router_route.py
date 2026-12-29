@@ -25,9 +25,9 @@ from typing import Optional
 
 import torch
 
+from sgl_nvidia_mega.common.jit import check as _check
 from sgl_nvidia_mega.common.jit import compile_source as _compile_source
 from sgl_nvidia_mega.common.jit import driver as _driver
-from sgl_nvidia_mega.common.jit import check as _check
 from sgl_nvidia_mega.common.jit import launch as _launch
 from sgl_nvidia_mega.common.jit import load as _load
 
@@ -63,7 +63,12 @@ def router_fused_max_m() -> int:
 
 
 def router_fused_enabled() -> bool:
-    return os.environ.get(ROUTER_FUSED_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    return os.environ.get(ROUTER_FUSED_ENV, "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def _smem_bytes(mtiles: int) -> int:
@@ -81,7 +86,11 @@ def load_router_route(device_index: int, mtiles: int, fast_topk: bool = True):
     with torch.cuda.device(device):
         torch.zeros(1, device=device)
         major, minor = torch.cuda.get_device_capability(device)
-        options = ("-std=c++17", f"-DRR_MTILES={mtiles}", f"-DRR_FAST_TOPK={int(fast_topk)}")
+        options = (
+            "-std=c++17",
+            f"-DRR_MTILES={mtiles}",
+            f"-DRR_FAST_TOPK={int(fast_topk)}",
+        )
         cubin = _compile_source(
             SOURCE.read_text(),
             f"glm5_router_route_m{mtiles}{'' if fast_topk else '_slowtopk'}",
@@ -105,9 +114,17 @@ def kernel_attributes(device_index: int, mtiles: int) -> dict:
     cu = _driver()
     k = load_router_route(device_index, mtiles)
     out = {}
-    for name in ("NUM_REGS", "LOCAL_SIZE_BYTES", "SHARED_SIZE_BYTES", "MAX_THREADS_PER_BLOCK"):
+    for name in (
+        "NUM_REGS",
+        "LOCAL_SIZE_BYTES",
+        "SHARED_SIZE_BYTES",
+        "MAX_THREADS_PER_BLOCK",
+    ):
         (v,) = _check(
-            cu.cuFuncGetAttribute(getattr(cu.CUfunction_attribute, f"CU_FUNC_ATTRIBUTE_{name}"), k.function),
+            cu.cuFuncGetAttribute(
+                getattr(cu.CUfunction_attribute, f"CU_FUNC_ATTRIBUTE_{name}"),
+                k.function,
+            ),
             name,
         )
         out[name.lower()] = int(v)
@@ -128,13 +145,17 @@ def stock_min_m() -> Optional[int]:
 class FusedRouterRoute:
     """Router GEMM + top-8 for one GLM-5.3-Flash MoE gate (weight [288, 4096] BF16, FP32 bias)."""
 
-    def __init__(self, device: torch.device, min_rows: int, max_rows: int, fast_topk: bool = True):
+    def __init__(
+        self, device: torch.device, min_rows: int, max_rows: int, fast_topk: bool = True
+    ):
         self.device = device
         self.min_rows = int(min_rows)
         self.max_rows = int(max_rows)
         idx = device.index if device.index is not None else torch.cuda.current_device()
         self.kernels = {
-            mt: load_router_route(idx, mt, fast_topk) for mt in (1, 2) if 8 * (mt - 1) < self.max_rows
+            mt: load_router_route(idx, mt, fast_topk)
+            for mt in (1, 2)
+            if 8 * (mt - 1) < self.max_rows
         }
 
     @staticmethod
@@ -142,9 +163,19 @@ class FusedRouterRoute:
         from sglang.srt.runtime_context import get_exec
 
         w = getattr(gate, "weight", None)
-        if w is None or w.dtype != torch.bfloat16 or tuple(w.shape) != (N, K) or not w.is_contiguous():
+        if (
+            w is None
+            or w.dtype != torch.bfloat16
+            or tuple(w.shape) != (N, K)
+            or not w.is_contiguous()
+        ):
             return f"router weight {None if w is None else (w.dtype, tuple(w.shape))}"
-        if bias is None or bias.dtype != torch.float32 or bias.numel() != N or not bias.is_contiguous():
+        if (
+            bias is None
+            or bias.dtype != torch.float32
+            or bias.numel() != N
+            or not bias.is_contiguous()
+        ):
             return "correction bias not FP32 [288]"
         if get_exec().deterministic.enable_deterministic_inference:
             return "deterministic inference routes on torch.mm"
@@ -153,7 +184,9 @@ class FusedRouterRoute:
     def serves(self, gate, x: torch.Tensor) -> bool:
         m = int(x.shape[0])
         return (
-            self.min_rows <= m <= min(self.max_rows, int(getattr(gate, "tiny_router_gemm_max_tokens", 0)))
+            self.min_rows
+            <= m
+            <= min(self.max_rows, int(getattr(gate, "tiny_router_gemm_max_tokens", 0)))
             and x.dtype == torch.bfloat16
             and x.dim() == 2
             and x.shape[1] == K
@@ -216,8 +249,10 @@ def stock_route(rt, x, weight, bias, scale, ids_out, wts_out):
     return logits
 
 
-def check(fused: FusedRouterRoute, rt, weight: torch.Tensor, bias: torch.Tensor, scale: float) -> str:
-    """"" when ids, weights and logits equal the stock path's bit for bit at every served M on
+def check(
+    fused: FusedRouterRoute, rt, weight: torch.Tensor, bias: torch.Tensor, scale: float
+) -> str:
+    """ "" when ids, weights and logits equal the stock path's bit for bit at every served M on
     random rows (wide exponent range, plus duplicated rows), else why not."""
     dev = weight.device
     g = torch.Generator(device=dev).manual_seed(54)
@@ -237,7 +272,9 @@ def check(fused: FusedRouterRoute, rt, weight: torch.Tensor, bias: torch.Tensor,
         torch.cuda.synchronize(dev)
         if not torch.equal(lg_a.view(torch.int32), lg_b.view(torch.int32)):
             return f"logits differ at M={m}"
-        if not torch.equal(ids_a, ids_b) or not torch.equal(wts_a.view(torch.int32), wts_b.view(torch.int32)):
+        if not torch.equal(ids_a, ids_b) or not torch.equal(
+            wts_a.view(torch.int32), wts_b.view(torch.int32)
+        ):
             return f"ids/weights differ at M={m}"
     return ""
 
@@ -256,9 +293,13 @@ def get_fused_router_route(rt, gate, bias) -> Optional[FusedRouterRoute]:
     if not why:
         min_m = stock_min_m()
         if min_m is None:
-            why = "SGLang's tiny_mma schedule for [288, 4096] is not (4 warps, cluster 8)"
+            why = (
+                "SGLang's tiny_mma schedule for [288, 4096] is not (4 warps, cluster 8)"
+            )
         else:
-            max_m = min(MAX_ROWS, int(getattr(gate, "tiny_router_gemm_max_tokens", 0)), rt.max_m)
+            max_m = min(
+                MAX_ROWS, int(getattr(gate, "tiny_router_gemm_max_tokens", 0)), rt.max_m
+            )
             lo = max(min_m, rt.fused_route_max_m + 1)
             if lo > max_m:
                 why = f"no M served (min {lo}, max {max_m})"
@@ -274,7 +315,9 @@ def get_fused_router_route(rt, gate, bias) -> Optional[FusedRouterRoute]:
         logger.warning("fused router+route declined: %s", why)
     else:
         logger.info(
-            "fused router+route active for M %d..%d (bitwise check PASS)", fused.min_rows, fused.max_rows
+            "fused router+route active for M %d..%d (bitwise check PASS)",
+            fused.min_rows,
+            fused.max_rows,
         )
     _FUSED[key] = fused
     return fused
@@ -292,15 +335,25 @@ class DeviceCheck:
         idx = device.index if device.index is not None else torch.cuda.current_device()
         major, minor = torch.cuda.get_device_capability(device)
         cubin = _compile_source(
-            SOURCE.read_text(), "glm5_router_route_cmp", f"sm_{major}{minor}a", ("-std=c++17",)
+            SOURCE.read_text(),
+            "glm5_router_route_cmp",
+            f"sm_{major}{minor}a",
+            ("-std=c++17",),
         )
         self.kernel = _load(cubin, "glm5_router_route_cmp", (128, 1, 1), 0)
         self.n = 32
-        (self.hptr,) = _check(cu.cuMemHostAlloc(4 * self.n, cu.CU_MEMHOSTALLOC_DEVICEMAP | cu.CU_MEMHOSTALLOC_PORTABLE), "cuMemHostAlloc")
+        (self.hptr,) = _check(
+            cu.cuMemHostAlloc(
+                4 * self.n, cu.CU_MEMHOSTALLOC_DEVICEMAP | cu.CU_MEMHOSTALLOC_PORTABLE
+            ),
+            "cuMemHostAlloc",
+        )
         self.host = (ctypes.c_uint32 * self.n).from_address(int(self.hptr))
         for i in range(self.n):
             self.host[i] = 0
-        (self.dptr,) = _check(cu.cuMemHostGetDevicePointer(self.hptr, 0), "cuMemHostGetDevicePointer")
+        (self.dptr,) = _check(
+            cu.cuMemHostGetDevicePointer(self.hptr, 0), "cuMemHostGetDevicePointer"
+        )
         self.ids = torch.empty((MAX_ROWS, TOP_K), dtype=torch.int32, device=device)
         self.wts = torch.empty((MAX_ROWS, TOP_K), dtype=torch.float32, device=device)
         self.rank = idx
@@ -310,7 +363,13 @@ class DeviceCheck:
                 time.sleep(30)
                 v = list(self.host)
                 by_m = {m: v[2 + m] for m in range(self.n - 2) if v[2 + m]}
-                logger.warning("ROUTER_FUSED_CHECK dev=%d calls=%d bad=%d by_m=%s", self.rank, v[0], v[1], by_m)
+                logger.warning(
+                    "ROUTER_FUSED_CHECK dev=%d calls=%d bad=%d by_m=%s",
+                    self.rank,
+                    v[0],
+                    v[1],
+                    by_m,
+                )
 
         threading.Thread(target=_log, daemon=True).start()
 

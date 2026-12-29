@@ -457,7 +457,12 @@ class MegaMoeFlashRuntime:
         """Build the fused router+route kernels and check them bitwise against tiny_gemm_bf16 +
         MoeRouteTop8_Flash on a random [288, 4096] router (the kernel takes the layer's weight as an
         argument, so one check covers every layer); decline (stay on the stock path) on any failure."""
-        from .router_route import FusedRouterRoute, check, router_fused_max_m, stock_min_m
+        from .router_route import (
+            FusedRouterRoute,
+            check,
+            router_fused_max_m,
+            stock_min_m,
+        )
 
         why = ""
         fused = None
@@ -482,7 +487,10 @@ class MegaMoeFlashRuntime:
                         self._get_route(False, False)
                         fused = FusedRouterRoute(self.device, lo, hi)
                         g = torch.Generator(device=self.device).manual_seed(5454)
-                        w = (torch.randn(288, HIDDEN, device=self.device, generator=g) * 0.02).bfloat16()
+                        w = (
+                            torch.randn(288, HIDDEN, device=self.device, generator=g)
+                            * 0.02
+                        ).bfloat16()
                         b = torch.randn(288, device=self.device, generator=g) * 0.01
                         why = check(fused, self, w, b, ROUTED_SCALE)
                     except Exception as exc:  # noqa: BLE001
@@ -503,7 +511,9 @@ class MegaMoeFlashRuntime:
             fused.max_rows,
         )
 
-    def router_fused_serves(self, gate, hidden_states: torch.Tensor, routing_bias) -> bool:
+    def router_fused_serves(
+        self, gate, hidden_states: torch.Tensor, routing_bias
+    ) -> bool:
         f = self.router_fused
         if f is None or gate is None:
             return False
@@ -521,7 +531,9 @@ class MegaMoeFlashRuntime:
             and f.serves(gate, hidden_states)
         )
 
-    def launch_router_fused(self, gate, hidden_states, routing_bias, routed_scaling_factor) -> None:
+    def launch_router_fused(
+        self, gate, hidden_states, routing_bias, routed_scaling_factor
+    ) -> None:
         """Ids/weights of every row into ids_buf/wts_buf (the pre-routed engine's inputs)."""
         self.router_fused(
             hidden_states,
@@ -539,7 +551,13 @@ class MegaMoeFlashRuntime:
 
                 self._router_fused_dev_check = DeviceCheck(self.device)
             self._router_fused_dev_check.run(
-                self, hidden_states, gate.weight, routing_bias, float(routed_scaling_factor), self.ids_buf, self.wts_buf
+                self,
+                hidden_states,
+                gate.weight,
+                routing_bias,
+                float(routed_scaling_factor),
+                self.ids_buf,
+                self.wts_buf,
             )
 
     def launch_moe_to_fp32(
@@ -614,7 +632,9 @@ class MegaMoeFlashRuntime:
         elif fused_gate is not None:
             # Router GEMM + top-8 in one launch (bitwise = tiny_gemm_bf16 + MoeRouteTop8_Flash); it
             # releases its dependents after its own wait, so a QUANT_BEFORE_WAIT engine may read x early.
-            self.launch_router_fused(fused_gate, hidden_states, routing_bias, routed_scaling_factor)
+            self.launch_router_fused(
+                fused_gate, hidden_states, routing_bias, routed_scaling_factor
+            )
             xp = self.xpre and fq and fp
             eng = self._get_engine(
                 inter, qa, swiglu_limit, False, False, False, fq, fast_pack=fp, xpre=xp
