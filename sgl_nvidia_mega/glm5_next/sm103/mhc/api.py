@@ -155,7 +155,9 @@ class OneshotArMhcRuntime:
         # Deferred Sinkhorn (needs the cluster path): a boundary writes the raw comb
         # logits and the next boundary finishes Sinkhorn under its all-reduce. Raw outputs are
         # tracked by identity; finalize_comb() converts one for any other reader.
-        self.defer_sinkhorn = os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_DEFER_SINKHORN", "0") not in ("", "0")
+        self.defer_sinkhorn = os.environ.get(
+            "SGLANG_NVIDIA_MEGA_ARMHC_DEFER_SINKHORN", "0"
+        ) not in ("", "0")
         self._raw_combs = {}
         self._hc_eps = None
         self.is_tp8 = self.tp_size == 8
@@ -229,7 +231,8 @@ class OneshotArMhcRuntime:
                     # Multi-row cluster kernel (SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M, default 0 = off)
                     rp = self.ext.set_ar_mhc_cluster_rpc(-1)
                     logger.info(
-                        "oneshot_ar_mhc cluster RPC path: rpc_max_m=%d max_active_rpc=%d", *rp
+                        "oneshot_ar_mhc cluster RPC path: rpc_max_m=%d max_active_rpc=%d",
+                        *rp,
                     )
 
         # Static workspace tensors (reused across all layers & CUDA-graph replays).
@@ -297,7 +300,9 @@ class OneshotArMhcRuntime:
         self.ext.finalize_raw_comb(t, out, float(self._hc_eps))
         return out
 
-    def _set_comb_flags(self, m: int, prev_comb: torch.Tensor, hc_eps: float, raw_ok: bool):
+    def _set_comb_flags(
+        self, m: int, prev_comb: torch.Tensor, hc_eps: float, raw_ok: bool
+    ):
         """Returns (prev_comb, out_raw) after arming the next launch's deferred-Sinkhorn flags."""
         if self.is_tp8:
             return self.finalize_comb(prev_comb), False
@@ -310,7 +315,9 @@ class OneshotArMhcRuntime:
             prev_comb, in_raw = self.finalize_comb(prev_comb), False
         out_raw = bool(self.defer_sinkhorn and raw_ok and cluster)
         if in_raw or out_raw:
-            self.ext.set_ar_mhc_next_comb_flags((1 if in_raw else 0) | (2 if out_raw else 0))
+            self.ext.set_ar_mhc_next_comb_flags(
+                (1 if in_raw else 0) | (2 if out_raw else 0)
+            )
         return prev_comb, out_raw
 
     def _mark_raw(self, t: torch.Tensor) -> None:
@@ -378,7 +385,9 @@ class OneshotArMhcRuntime:
                 self.deadline_ns,
             )
         else:
-            prev_comb, out_raw = self._set_comb_flags(m, prev_comb, hc_eps, next_comb_raw_ok)
+            prev_comb, out_raw = self._set_comb_flags(
+                m, prev_comb, hc_eps, next_comb_raw_ok
+            )
             self.ext.oneshot_ar_mhc_run(
                 self.ring_id,
                 x_local.contiguous(),
@@ -472,7 +481,9 @@ class OneshotArMhcRuntime:
                 self.deadline_ns,
             )
         else:
-            prev_comb, out_raw = self._set_comb_flags(m, prev_comb, hc_eps, next_comb_raw_ok)
+            prev_comb, out_raw = self._set_comb_flags(
+                m, prev_comb, hc_eps, next_comb_raw_ok
+            )
             self.ext.oneshot_deferred_moe_ar_mhc_run(
                 self.ring_id,
                 routed_output.contiguous(),
@@ -566,7 +577,9 @@ class OneshotArMhcRuntime:
                 self.deadline_ns,
             )
         else:
-            prev_comb, out_raw = self._set_comb_flags(m, prev_comb, hc_eps, next_comb_raw_ok)
+            prev_comb, out_raw = self._set_comb_flags(
+                m, prev_comb, hc_eps, next_comb_raw_ok
+            )
             self.ext.oneshot_deferred_fp32_ar_mhc_run(
                 self.ring_id,
                 moe_fp32,
