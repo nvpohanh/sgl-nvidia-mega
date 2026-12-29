@@ -155,7 +155,9 @@ class OneshotArMhcRuntime:
         # Deferred Sinkhorn (needs the cluster path): a boundary writes the raw comb
         # logits and the next boundary finishes Sinkhorn under its all-reduce. Raw outputs are
         # tracked by identity; finalize_comb() converts one for any other reader.
-        self.defer_sinkhorn = os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_DEFER_SINKHORN", "0") not in ("", "0")
+        self.defer_sinkhorn = os.environ.get(
+            "SGLANG_NVIDIA_MEGA_ARMHC_DEFER_SINKHORN", "0"
+        ) not in ("", "0")
         self._raw_combs = {}
         self._hc_eps = None
         self.is_tp8 = self.tp_size == 8
@@ -202,8 +204,13 @@ class OneshotArMhcRuntime:
             )
             # Barrier after sentinel fill so no peer pushes before all 8 rings are armed.
             dist.barrier(group=tp_group.cpu_group)
-            if (os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_TP8_CLUSTER", "0") not in ("", "0")
-                    and os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER", "0") not in ("", "0")):
+            if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_TP8_CLUSTER", "0") not in (
+                "",
+                "0",
+            ) and os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER", "0") not in (
+                "",
+                "0",
+            ):
                 self._init_tp8_cluster(tp_group)
         else:
             self.ext = load_oneshot_ar_mhc_extension()
@@ -239,7 +246,8 @@ class OneshotArMhcRuntime:
                     # Multi-row cluster kernel (SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M, default 0 = off)
                     rp = self.ext.set_ar_mhc_cluster_rpc(-1)
                     logger.info(
-                        "oneshot_ar_mhc cluster RPC path: rpc_max_m=%d max_active_rpc=%d", *rp
+                        "oneshot_ar_mhc cluster RPC path: rpc_max_m=%d max_active_rpc=%d",
+                        *rp,
                     )
 
         # Static workspace tensors (reused across all layers & CUDA-graph replays).
@@ -274,29 +282,42 @@ class OneshotArMhcRuntime:
     def _init_tp8_cluster(self, tp_group) -> None:
         ext = load_oneshot_ar_mhc_extension()
         nbytes = int(ext.mnnvl8_ring_bytes(self.max_m))
-        backend, peer_ptrs, mcast_ptr, keepalive = _alloc_mnnvl_symmetric_buffer(nbytes, tp_group, self.device)
+        backend, peer_ptrs, mcast_ptr, keepalive = _alloc_mnnvl_symmetric_buffer(
+            nbytes, tp_group, self.device
+        )
         self._symm_keepalive_cl = keepalive
-        ext.init_mnnvl8_ring(self.ring_cl, self.tp_rank, self.max_m, peer_ptrs, int(mcast_ptr))
+        ext.init_mnnvl8_ring(
+            self.ring_cl, self.tp_rank, self.max_m, peer_ptrs, int(mcast_ptr)
+        )
         dist.barrier(group=tp_group.cpu_group)
         cl = ext.set_ar_mhc_cluster_mode(-1, -1, -1, 8)
-        self.row_steps_cl = torch.zeros((self.max_m,), dtype=torch.int32, device=self.device)
+        self.row_steps_cl = torch.zeros(
+            (self.max_m,), dtype=torch.int32, device=self.device
+        )
         self.ext_cl = ext
         # The TP8 instantiations are built with the early PDL trigger only (SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL=1).
         self.tp8_cluster = bool(cl[0]) and int(cl[3]) > 0 and bool(int(cl[1]) & 2)
         if bool(cl[0]) and not self.tp8_cluster and self.tp_rank == 0:
             logger.warning(
                 "oneshot_ar_mhc TP8 cluster path off (needs SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL=1 and a co-resident "
-                "16-CTA cluster): flags=%d max_active_clusters=%d; TP8 boundaries run the stock kernel", cl[1], cl[3],
+                "16-CTA cluster): flags=%d max_active_clusters=%d; TP8 boundaries run the stock kernel",
+                cl[1],
+                cl[3],
             )
         if self.tp_rank == 0:
             logger.info(
                 "oneshot_ar_mhc TP8 cluster path: on=%s backend=%s mode=%s enabled=%d flags=%d max_m=%d "
                 "max_active_clusters=%d",
-                self.tp8_cluster, backend, "MCAST" if mcast_ptr else "UNICAST", *cl,
+                self.tp8_cluster,
+                backend,
+                "MCAST" if mcast_ptr else "UNICAST",
+                *cl,
             )
 
     def _cl8(self, m: int) -> bool:
-        return self.tp8_cluster and bool(self.ext_cl.ar_mhc_cluster_will_run(m, 8, self.use_pdl))
+        return self.tp8_cluster and bool(
+            self.ext_cl.ar_mhc_cluster_will_run(m, 8, self.use_pdl)
+        )
 
     def supports_m(self, m: int) -> bool:
         return 1 <= m <= self.max_m
@@ -331,10 +352,14 @@ class OneshotArMhcRuntime:
         if not self.is_raw_comb(t):
             return t
         out = torch.empty_like(t)
-        (self.ext_cl if self.is_tp8 else self.ext).finalize_raw_comb(t, out, float(self._hc_eps))
+        (self.ext_cl if self.is_tp8 else self.ext).finalize_raw_comb(
+            t, out, float(self._hc_eps)
+        )
         return out
 
-    def _set_comb_flags(self, m: int, prev_comb: torch.Tensor, hc_eps: float, raw_ok: bool):
+    def _set_comb_flags(
+        self, m: int, prev_comb: torch.Tensor, hc_eps: float, raw_ok: bool
+    ):
         """Returns (prev_comb, out_raw) after arming the next launch's deferred-Sinkhorn flags."""
         if self.is_tp8 and not self.tp8_cluster:
             return self.finalize_comb(prev_comb), False
@@ -416,9 +441,13 @@ class OneshotArMhcRuntime:
                 self.deadline_ns,
             )
         else:
-            prev_comb, out_raw = self._set_comb_flags(m, prev_comb, hc_eps, next_comb_raw_ok)
+            prev_comb, out_raw = self._set_comb_flags(
+                m, prev_comb, hc_eps, next_comb_raw_ok
+            )
             ext, ring, row_steps = (
-                (self.ext_cl, self.ring_cl, self.row_steps_cl) if self.is_tp8 else (self.ext, self.ring_id, self.row_steps)
+                (self.ext_cl, self.ring_cl, self.row_steps_cl)
+                if self.is_tp8
+                else (self.ext, self.ring_id, self.row_steps)
             )
             ext.oneshot_ar_mhc_run(
                 ring,
@@ -513,9 +542,13 @@ class OneshotArMhcRuntime:
                 self.deadline_ns,
             )
         else:
-            prev_comb, out_raw = self._set_comb_flags(m, prev_comb, hc_eps, next_comb_raw_ok)
+            prev_comb, out_raw = self._set_comb_flags(
+                m, prev_comb, hc_eps, next_comb_raw_ok
+            )
             ext, ring, row_steps = (
-                (self.ext_cl, self.ring_cl, self.row_steps_cl) if self.is_tp8 else (self.ext, self.ring_id, self.row_steps)
+                (self.ext_cl, self.ring_cl, self.row_steps_cl)
+                if self.is_tp8
+                else (self.ext, self.ring_id, self.row_steps)
             )
             ext.oneshot_deferred_moe_ar_mhc_run(
                 ring,
@@ -610,9 +643,13 @@ class OneshotArMhcRuntime:
                 self.deadline_ns,
             )
         else:
-            prev_comb, out_raw = self._set_comb_flags(m, prev_comb, hc_eps, next_comb_raw_ok)
+            prev_comb, out_raw = self._set_comb_flags(
+                m, prev_comb, hc_eps, next_comb_raw_ok
+            )
             ext, ring, row_steps = (
-                (self.ext_cl, self.ring_cl, self.row_steps_cl) if self.is_tp8 else (self.ext, self.ring_id, self.row_steps)
+                (self.ext_cl, self.ring_cl, self.row_steps_cl)
+                if self.is_tp8
+                else (self.ext, self.ring_id, self.row_steps)
             )
             ext.oneshot_deferred_fp32_ar_mhc_run(
                 ring,

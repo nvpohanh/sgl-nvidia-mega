@@ -11,8 +11,6 @@ extension is replaced by a recorder; no kernel runs.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
