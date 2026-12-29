@@ -11,6 +11,8 @@ extension is replaced by a recorder; no kernel runs.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -172,7 +174,11 @@ def test_parallel_poll_is_a_separate_build(monkeypatch, value):
     mhc_api._build_ext("oneshot_ar_mhc_sm103_ext", "oneshot_ar_mhc_sm103.cu")
     on = value == "1"
     assert ("-DARMHC_PARALLEL_POLL" in built["extra_cuda_cflags"]) is on
-    assert built["name"] == built["build_subdir"] == "oneshot_ar_mhc_sm103_ext" + ("_ppoll" if on else "")
+    assert (
+        built["name"]
+        == built["build_subdir"]
+        == "oneshot_ar_mhc_sm103_ext" + ("_ppoll" if on else "")
+    )
     built.clear()
     mhc_api._build_ext("oneshot_mnnvl_tp8_sm103_ext", "oneshot_mnnvl_tp8_sm103.cu")
     assert "-DARMHC_PARALLEL_POLL" not in built["extra_cuda_cflags"]
@@ -181,6 +187,14 @@ def test_parallel_poll_is_a_separate_build(monkeypatch, value):
 def test_parallel_tail_is_refused_without_its_prerequisites():
     from pathlib import Path
 
-    cu = (Path(mhc_api.__file__).resolve().parent / "oneshot_ar_mhc_sm103.cu").read_text()
-    assert "SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL=1 needs SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL=1" in cu
-    assert "the parallel tail (SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL) needs world size 4 or 8" in cu
+    cu = (
+        Path(mhc_api.__file__).resolve().parent / "oneshot_ar_mhc_sm103.cu"
+    ).read_text()
+    assert (
+        "SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL=1 needs SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL=1"
+        in cu
+    )
+    assert (
+        "the parallel tail (SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL) needs world size 4 or 8"
+        in cu
+    )

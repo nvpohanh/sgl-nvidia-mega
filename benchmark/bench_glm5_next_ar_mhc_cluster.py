@@ -126,7 +126,9 @@ def run(args):
     def barrier():
         dist.barrier(group=gloo)
 
-    grp = SimpleNamespace(world_size=tp, rank_in_group=_RANK, cpu_group=gloo, device_group=world)
+    grp = SimpleNamespace(
+        world_size=tp, rank_in_group=_RANK, cpu_group=gloo, device_group=world
+    )
     rt = mhc.init_oneshot_ar_mhc_runtime(grp, deadline_s=args.deadline_s)
     if tp == 8:
         assert rt.is_tp8 and rt.tp8_cluster, "TP8 cluster path did not come up"
@@ -136,9 +138,16 @@ def run(args):
         ring_cl, steps_cl = rt.ring_id, rt.row_steps
     cl0 = list(C.set_ar_mhc_cluster_mode(1, 2, 8, tp))
     rpc = list(C.set_ar_mhc_cluster_rpc(args.rpc_max_m))
-    emit("env", tp=tp, mega=mhc.__file__, cluster=cl0, rpc=rpc, host=os.uname().nodename,
-         parallel_poll=os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_POLL", "0"),
-         name=torch.cuda.get_device_properties(dev).name)
+    emit(
+        "env",
+        tp=tp,
+        mega=mhc.__file__,
+        cluster=cl0,
+        rpc=rpc,
+        host=os.uname().nodename,
+        parallel_poll=os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_POLL", "0"),
+        name=torch.cuda.get_device_properties(dev).name,
+    )
 
     L = args.sets
     eps = (1e-6, 1e-6, 1e-5, mhc.ONESHOT_AR_MHC_POST_MULT)
@@ -147,7 +156,10 @@ def run(args):
     hc_fn = [torch.randn(24, 4 * HID, device=dev, generator=g) * 0.02 for _ in range(L)]
     hc_scale = torch.tensor([0.9, 1.1, 1.3], device=dev)
     hc_base = torch.randn(24, device=dev, generator=g) * 0.3
-    norm_w = [(1.0 + 0.1 * torch.randn(HID, device=dev, generator=g)).to(torch.bfloat16) for _ in range(L)]
+    norm_w = [
+        (1.0 + 0.1 * torch.randn(HID, device=dev, generator=g)).to(torch.bfloat16)
+        for _ in range(L)
+    ]
 
     for mode in args.modes:
         for M in args.ms:
@@ -160,16 +172,34 @@ def run(args):
             comb0 = (pc_ / pc_.sum(-1, keepdim=True)).reshape(M, 16).contiguous()
             gr = torch.Generator(device=dev)
             gr.manual_seed(99 + _RANK + 17 * M)  # per-rank partials
-            xl = [(torch.randn(M, HID, device=dev, generator=gr) * 0.5).to(torch.bfloat16) for _ in range(L)]
-            sh = (torch.randn(M, HID, device=dev, generator=gr) * 0.3).to(torch.bfloat16)
-            f32src = [torch.randn(M, HID, device=dev, generator=gr) * 0.5 for _ in range(L)]
+            xl = [
+                (torch.randn(M, HID, device=dev, generator=gr) * 0.5).to(torch.bfloat16)
+                for _ in range(L)
+            ]
+            sh = (torch.randn(M, HID, device=dev, generator=gr) * 0.3).to(
+                torch.bfloat16
+            )
+            f32src = [
+                torch.randn(M, HID, device=dev, generator=gr) * 0.5 for _ in range(L)
+            ]
             f32 = [torch.zeros(M, HID, device=dev) for _ in range(NP)]
-            routed = (torch.randn(M * 8, HID, device=dev, generator=gr) * 0.5).to(torch.bfloat16)
-            perm = torch.arange(M * 8, device=dev, dtype=torch.int32).reshape(M, 8).contiguous()
+            routed = (torch.randn(M * 8, HID, device=dev, generator=gr) * 0.5).to(
+                torch.bfloat16
+            )
+            perm = (
+                torch.arange(M * 8, device=dev, dtype=torch.int32)
+                .reshape(M, 8)
+                .contiguous()
+            )
             perm[:, 7] = -1
             ew = torch.rand(M, 8, device=dev, generator=gr).contiguous()
-            res = [torch.empty(M, 4 * HID, device=dev, dtype=torch.bfloat16) for _ in range(NP)]
-            xn = [torch.empty(M, HID, device=dev, dtype=torch.bfloat16) for _ in range(NP)]
+            res = [
+                torch.empty(M, 4 * HID, device=dev, dtype=torch.bfloat16)
+                for _ in range(NP)
+            ]
+            xn = [
+                torch.empty(M, HID, device=dev, dtype=torch.bfloat16) for _ in range(NP)
+            ]
             npost = [torch.empty(M, 4, device=dev) for _ in range(NP)]
             ncomb = [torch.empty(M, 16, device=dev) for _ in range(NP)]
 
@@ -184,25 +214,47 @@ def run(args):
                 cc = comb0 if i == 0 else ncomb[i - 1]
                 s = i % L
                 r = slice(lo, hi)
-                mid = (rin[r], pp[r], cc[r], hc_fn[s], hc_scale, hc_base, norm_w[s], res[i][r], xn[i][r],
-                       npost[i][r], ncomb[i][r], rt.part_ws, rt.tickets)
+                mid = (
+                    rin[r],
+                    pp[r],
+                    cc[r],
+                    hc_fn[s],
+                    hc_scale,
+                    hc_base,
+                    norm_w[s],
+                    res[i][r],
+                    xn[i][r],
+                    npost[i][r],
+                    ncomb[i][r],
+                    rt.part_ws,
+                    rt.tickets,
+                )
                 if arm in ("k1", "k16"):
                     sk = 16 if arm == "k16" else 32
                     tail = mid + (rt.row_steps, *eps, sk, True, rt.deadline_ns)
                     if tp == 8:
-                        fns = (S.oneshot_tp8_ar_mhc_run, S.oneshot_tp8_deferred_moe_ar_mhc_run,
-                               S.oneshot_tp8_deferred_fp32_ar_mhc_run)
+                        fns = (
+                            S.oneshot_tp8_ar_mhc_run,
+                            S.oneshot_tp8_deferred_moe_ar_mhc_run,
+                            S.oneshot_tp8_deferred_fp32_ar_mhc_run,
+                        )
                         head = (rt.ring_id, rt.tp8_mode)
                     else:
-                        fns = (S.oneshot_ar_mhc_run, S.oneshot_deferred_moe_ar_mhc_run,
-                               S.oneshot_deferred_fp32_ar_mhc_run)
+                        fns = (
+                            S.oneshot_ar_mhc_run,
+                            S.oneshot_deferred_moe_ar_mhc_run,
+                            S.oneshot_deferred_fp32_ar_mhc_run,
+                        )
                         head = (rt.ring_id,)
                 else:
                     if CLUSTER_ARMS[arm][2]:
                         C.set_ar_mhc_next_comb_flags((1 if i > 0 else 0) | 2)
                     tail = mid + (steps_cl, *eps, 0, True, rt.deadline_ns)
-                    fns = (C.oneshot_ar_mhc_run, C.oneshot_deferred_moe_ar_mhc_run,
-                           C.oneshot_deferred_fp32_ar_mhc_run)
+                    fns = (
+                        C.oneshot_ar_mhc_run,
+                        C.oneshot_deferred_moe_ar_mhc_run,
+                        C.oneshot_deferred_fp32_ar_mhc_run,
+                    )
                     head = (ring_cl,)
                 if mode == 0:
                     fns[0](*head, xl[s][r], *tail)
@@ -255,15 +307,27 @@ def run(args):
             for a in arms:
                 setarm(a)
                 routes[a] = int(C.ar_mhc_cluster_rpc_for(M, tp, True))
-            emit("exact", tp=tp, m=M, mode=mode, ref=ref_arm, tensors=4 * ne, rpc_route=routes,
-                 n_bad_tensors={a: n_bad(snaps[a], ref) for a in snaps})
+            emit(
+                "exact",
+                tp=tp,
+                m=M,
+                mode=mode,
+                ref=ref_arm,
+                tensors=4 * ne,
+                rpc_route=routes,
+                n_bad_tensors={a: n_bad(snaps[a], ref) for a in snaps},
+            )
 
             rnd = random.Random(7 + _RANK + 31 * M + 97 * mode)
             side = torch.cuda.Stream()
             sa = torch.randn(4096, 4096, device=dev).to(torch.bfloat16)
             sb = torch.randn(4096, 4096, device=dev).to(torch.bfloat16)
             sc = torch.empty(4096, 4096, device=dev, dtype=torch.bfloat16)
-            for arm in [a for a in FUZZ_ARMS if a in arms and args.fuzz_eager + args.fuzz_graph > 0]:
+            for arm in [
+                a
+                for a in FUZZ_ARMS
+                if a in arms and args.fuzz_eager + args.fuzz_graph > 0
+            ]:
                 r_ref = snaps[arm]
                 setarm(arm)
                 nb_e = 0
@@ -275,7 +339,11 @@ def run(args):
                         with torch.cuda.stream(side):
                             for _ in range(rnd.choice([1, 4, 16])):
                                 torch.mm(sa, sb, out=sc)
-                    chain(arm, ne, [rnd.choice([0, 0, 500, 2000, 8000, 30000]) for _ in range(ne)])
+                    chain(
+                        arm,
+                        ne,
+                        [rnd.choice([0, 0, 500, 2000, 8000, 30000]) for _ in range(ne)],
+                    )
                     torch.cuda.synchronize()
                     nb_e += int(n_bad(snap(arm, ne), r_ref) > 0)
                 nb_g, nrep = 0, 0
@@ -292,8 +360,17 @@ def run(args):
                             nb_g += int(n_bad(snap(arm, ne), r_ref) > 0)
                     torch.cuda.synchronize()
                     del gg
-                emit("fuzz", tp=tp, m=M, mode=mode, arm=arm, eager=args.fuzz_eager, eager_bad=nb_e,
-                     graph_replays=nrep, graph_bad_checks=nb_g)
+                emit(
+                    "fuzz",
+                    tp=tp,
+                    m=M,
+                    mode=mode,
+                    arm=arm,
+                    eager=args.fuzz_eager,
+                    eager_bad=nb_e,
+                    graph_replays=nrep,
+                    graph_bad_checks=nb_g,
+                )
 
             if args.no_time:
                 continue
@@ -316,18 +393,34 @@ def run(args):
                     del g1, g2
             summ = {k: round(sum(v) / len(v), 3) for k, v in tt.items()}
             base = summ.get("cx")
-            emit("time", tp=tp, m=M, mode=mode, us_per_boundary=summ, rounds=tt,
-                 delta_vs_cx={k: round(v - base, 3) for k, v in summ.items()} if base else None)
+            emit(
+                "time",
+                tp=tp,
+                m=M,
+                mode=mode,
+                us_per_boundary=summ,
+                rounds=tt,
+                delta_vs_cx={k: round(v - base, 3) for k, v in summ.items()}
+                if base
+                else None,
+            )
     C.set_ar_mhc_cluster_mode(cl0[0], cl0[1], -1, -1)
 
 
 def main():
     global _RANK, _OUT
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ms", type=lambda s: [int(x) for x in s.split(",")], default=[1, 6, 12, 18])
-    ap.add_argument("--modes", type=lambda s: [int(x) for x in s.split(",")], default=[0, 2, 1])
-    ap.add_argument("--arms", type=lambda s: s.split(","),
-                    default=["k1", "k16", "c", "cu", "cx", "ct", "cxd", "ctd"])
+    ap.add_argument(
+        "--ms", type=lambda s: [int(x) for x in s.split(",")], default=[1, 6, 12, 18]
+    )
+    ap.add_argument(
+        "--modes", type=lambda s: [int(x) for x in s.split(",")], default=[0, 2, 1]
+    )
+    ap.add_argument(
+        "--arms",
+        type=lambda s: s.split(","),
+        default=["k1", "k16", "c", "cu", "cx", "ct", "cxd", "ctd"],
+    )
     ap.add_argument("--rpc-max-m", type=int, default=28)
     ap.add_argument("--sets", type=int, default=24)
     ap.add_argument("--n1", type=int, default=8)
