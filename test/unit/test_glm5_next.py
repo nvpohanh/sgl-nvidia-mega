@@ -670,10 +670,15 @@ def test_moe_engine_option_combinations_are_checked():
     )
     assert eng.knobs()["xpre"] and eng.knobs()["depth"] == 3
     base = Nvfp4MoeSmallM_Flash(inter=256)
-    scales = Nvfp4MoeSmallM_Flash(inter=256, smem_expert_scales=True, skip_exit_cluster_barrier=True)
+    scales = Nvfp4MoeSmallM_Flash(
+        inter=256, smem_expert_scales=True, skip_exit_cluster_barrier=True
+    )
     # one (g1, gs2, g2) FP32 triple per unit, at most MAX_TILES units per CTA
     assert scales.smem_bytes >= base.smem_bytes + 256 * 12
-    assert scales.knobs()["smem_expert_scales"] and scales.knobs()["skip_exit_cluster_barrier"]
+    assert (
+        scales.knobs()["smem_expert_scales"]
+        and scales.knobs()["skip_exit_cluster_barrier"]
+    )
 
 
 def test_launch_mega_moe_fp32_passes_keyword_args_for_bypassed_and_standard():
