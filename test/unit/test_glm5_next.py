@@ -607,6 +607,92 @@ def test_gemm_tgv_hook_inert_when_inactive_and_active_when_enabled():
     assert len(orig_called) == 2
 
 
+def test_fused_route_max_m_env_defaults_parses_and_clamps(monkeypatch):
+    env = moe_constants.MOE_FLASH_FUSED_ROUTE_MAX_M_ENV
+    monkeypatch.delenv(env, raising=False)
+    assert (
+        moe_runtime.fused_route_max_m()
+        == moe_constants.MOE_FLASH_FUSED_ROUTE_MAX_M
+        == 4
+    )
+    monkeypatch.setenv(env, "6")
+    assert moe_runtime.fused_route_max_m() == 6
+    monkeypatch.setenv(env, "99")
+    assert moe_runtime.fused_route_max_m() == moe_constants.MAX_ROWS
+    monkeypatch.setenv(env, "-3")
+    assert moe_runtime.fused_route_max_m() == 0
+    monkeypatch.setenv(env, "six")
+    with pytest.raises(ValueError):
+        moe_runtime.fused_route_max_m()
+
+
+def test_moe_flash_max_m_env_defaults_and_clamps(monkeypatch):
+    env = moe_runtime.MOE_FLASH_MAX_M_ENV
+    monkeypatch.delenv(env, raising=False)
+    assert moe_runtime.mega_nvfp4_moe_max_m() == moe_constants.MOE_FLASH_MAX_M
+    monkeypatch.setenv(env, "18")
+    assert moe_runtime.mega_nvfp4_moe_max_m() == 18
+    monkeypatch.setenv(env, "64")
+    assert moe_runtime.mega_nvfp4_moe_max_m() == moe_constants.MAX_ROWS
+    monkeypatch.setenv(env, "0")
+    assert moe_runtime.mega_nvfp4_moe_max_m() == 1
+
+
+def test_moe_small_m_engine_options_default_off_and_validate(monkeypatch):
+    for env in (
+        moe_runtime.MOE_FQ_ENV,
+        moe_runtime.MOE_FP_ENV,
+        moe_runtime.MOE_DEPTH_ENV,
+        moe_runtime.MOE_XPRE_ENV,
+    ):
+        monkeypatch.delenv(env, raising=False)
+        assert not moe_runtime._env_flag(env)
+    assert moe_runtime._env_choice(moe_runtime.MOE_DEPTH_ENV, (0, 2, 3)) == 0
+    monkeypatch.setenv(moe_runtime.MOE_DEPTH_ENV, "3")
+    assert moe_runtime._env_choice(moe_runtime.MOE_DEPTH_ENV, (0, 2, 3)) == 3
+    monkeypatch.setenv(moe_runtime.MOE_DEPTH_ENV, "4")
+    with pytest.raises(ValueError):
+        moe_runtime._env_choice(moe_runtime.MOE_DEPTH_ENV, (0, 2, 3))
+
+
+def test_moe_engine_option_combinations_are_checked():
+    pytest.importorskip("cutlass")
+    from sgl_nvidia_mega.glm5_next.sm103.moe.engine_flash import Nvfp4MoeSmallM_Flash
+
+    with pytest.raises(ValueError):
+        Nvfp4MoeSmallM_Flash(inter=256, fused_route=True, fast_pack=True)
+    with pytest.raises(ValueError):
+        Nvfp4MoeSmallM_Flash(inter=256, fuse_quant=True, xpre=True)
+    with pytest.raises(ValueError):
+        Nvfp4MoeSmallM_Flash(inter=256, depth=4)
+    eng = Nvfp4MoeSmallM_Flash(
+        inter=256, fuse_quant=True, fast_pack=True, depth=3, xpre=True
+    )
+    assert eng.knobs()["xpre"] and eng.knobs()["depth"] == 3
+
+
+def test_router_fused_env_defaults_off_and_max_m_clamps(monkeypatch):
+    from sgl_nvidia_mega.glm5_next.sm103.moe import router_route
+
+    monkeypatch.delenv(router_route.ROUTER_FUSED_ENV, raising=False)
+    monkeypatch.delenv(router_route.ROUTER_FUSED_MAX_M_ENV, raising=False)
+    assert not router_route.router_fused_enabled()
+    assert router_route.router_fused_max_m() == 8
+    monkeypatch.setenv(router_route.ROUTER_FUSED_ENV, "1")
+    assert router_route.router_fused_enabled()
+    monkeypatch.setenv(router_route.ROUTER_FUSED_MAX_M_ENV, "40")
+    assert router_route.router_fused_max_m() == router_route.MAX_ROWS
+
+
+def test_fused_router_route_declines_without_a_built_kernel():
+    x = torch.zeros(6, 4096, dtype=torch.bfloat16)
+    with patch.object(runtime_hooks, "get_mega_moe_flash_runtime", return_value=None):
+        assert not runtime_hooks._fused_router_route_ok(SimpleNamespace(), x)
+    rt = SimpleNamespace(router_fused=None, fused_route_max_m=4)
+    with patch.object(runtime_hooks, "get_mega_moe_flash_runtime", return_value=rt):
+        assert not runtime_hooks._fused_router_route_ok(SimpleNamespace(), x)
+
+
 def test_launch_mega_moe_fp32_passes_keyword_args_for_bypassed_and_standard():
     import inspect
 
@@ -726,6 +812,9 @@ def test_around_moe_forward_normal_handles_both_sglang_signatures():
             runtime_hooks, "mega_nvfp4_moe_handback_reason", return_value=None
         ),
         patch.object(runtime_hooks, "_run_mega_moe_flash", side_effect=fake_run),
+        # The fake MoE has no real gate: keep the fused router+route out of the call
+        # (on a GPU host it would build the real MoE runtime).
+        patch.object(runtime_hooks, "_fused_router_route_ok", return_value=False),
     ):
         # Fast path engages even when SGLang passes leave_output_sum=False.
         out = runtime_hooks._around_moe_forward_normal(

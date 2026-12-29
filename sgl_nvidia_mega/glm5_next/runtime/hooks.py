@@ -107,6 +107,9 @@ SGLANG_READS = {
         "BYPASSED",
         "STANDARD",
         "topk_config",
+        "output_format",
+        "_resolve_routing_inputs",
+        "is_expert_remapping_enabled",
         "apply_routed_scaling_factor_on_output",
         "forward_cuda",
         "topk_ids",
@@ -289,6 +292,37 @@ def _apply_registered_hooks() -> None:
 # ---------------------------------------------------------------------------
 # Slot 1: moe_flash (Nvfp4MoeSmallM_Flash, M <= 16)
 # ---------------------------------------------------------------------------
+# Stands for the BYPASSED top-k output when the fused router+route kernel serves the call
+_FUSED_ROUTER_ROUTE = object()
+
+
+def _fused_router_route_ok(moe_module: Any, hidden_states: torch.Tensor) -> bool:
+    """The call routes on SGLang's BYPASSED path (mega route kernel) with no expert remapping and the
+    fused router+route kernel serves its shape (SGLang's own tiny_mma router at this M)."""
+    rt = get_mega_moe_flash_runtime()
+    if rt is None or getattr(rt, "router_fused", None) is None:
+        return False
+    try:
+        import sglang.srt.layers.moe.topk as _T
+
+        topk = moe_module.topk
+        if topk.topk_config.output_format != _T.TopKOutputFormat.BYPASSED:
+            return False
+        _, info = topk._resolve_routing_inputs(None, None)
+        if info is not None and (
+            _T.is_expert_remapping_enabled()
+            or info.ep_dispatch_algorithm in ("fake", "lp")
+        ):
+            return False
+        if int(hidden_states.shape[0]) <= rt.fused_route_max_m:
+            return False
+        return rt.router_fused_serves(
+            moe_module.gate, hidden_states, get_routing_bias(moe_module)
+        )
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _launch_mega_moe_fp32(
     rt: Any,
     moe_module: Any,
@@ -298,6 +332,15 @@ def _launch_mega_moe_fp32(
 ) -> torch.Tensor:
     from sglang.srt.layers.moe.topk import TopKOutputFormat
 
+    if topk_output is _FUSED_ROUTER_ROUTE:
+        return rt.launch_moe_to_fp32(
+            layer=moe_module.experts,
+            hidden_states=hidden_states,
+            router_logits=None,
+            routing_bias=get_routing_bias(moe_module),
+            routed_scaling_factor=float(moe_module.routed_scaling_factor),
+            fused_gate=moe_module.gate,
+        )
     if topk_output.format == TopKOutputFormat.BYPASSED:
         logits = (
             router_logits
@@ -471,11 +514,15 @@ def _around_moe_forward_dual_stream(
             self, hidden_states, gemm_output_zero_allocator, *args, **kwargs
         )
 
-    router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-    if bypass:
-        topk_output = self.topk.forward_cuda(hidden_states, router_logits)
+    if _fused_router_route_ok(self, hidden_states):
+        router_logits = None
+        topk_output = _FUSED_ROUTER_ROUTE
     else:
-        topk_output = self.topk(hidden_states, router_logits)
+        router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+        if bypass:
+            topk_output = self.topk.forward_cuda(hidden_states, router_logits)
+        else:
+            topk_output = self.topk(hidden_states, router_logits)
 
     return _run_mega_moe_flash(
         self,
@@ -508,8 +555,12 @@ def _around_moe_forward_normal(
             self, hidden_states, gemm_output_zero_allocator, *args, **kwargs
         )
 
-    router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-    topk_output = self.topk(hidden_states, router_logits)
+    if _fused_router_route_ok(self, hidden_states):
+        router_logits = None
+        topk_output = _FUSED_ROUTER_ROUTE
+    else:
+        router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+        topk_output = self.topk(hidden_states, router_logits)
 
     return _run_mega_moe_flash(
         self,
