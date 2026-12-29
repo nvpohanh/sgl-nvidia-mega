@@ -242,7 +242,9 @@ class MegaMoeFlashRuntime:
         self._route_cache: Dict[Tuple[bool, bool], object] = {}
         self._fin_cache: Dict[bool, object] = {}
 
-    def _get_route(self, logits_bf16: bool, bias_bf16: bool, trigger_after_wait: bool = False):
+    def _get_route(
+        self, logits_bf16: bool, bias_bf16: bool, trigger_after_wait: bool = False
+    ):
         key = (bool(logits_bf16), bool(bias_bf16), bool(trigger_after_wait))
         fn = self._route_cache.get(key)
         if fn is None:
@@ -392,18 +394,35 @@ class MegaMoeFlashRuntime:
         if self.fast_pack:
             fp_qas = sorted({_pick_q_acc(inter, m) for m in range(1, MOE_FP_MAX_M + 1)})
             for qa in fp_qas:
-                self._get_engine(inter, qa, swiglu_limit, False, False, False, fast_pack=True)
+                self._get_engine(
+                    inter, qa, swiglu_limit, False, False, False, fast_pack=True
+                )
         if self.fuse_quant:
             fq_qas = sorted({_pick_q_acc(inter, m) for m in range(1, MOE_FQ_MAX_M + 1)})
             for qa in fq_qas:
                 self._get_engine(inter, qa, swiglu_limit, False, False, False, True)
                 if self.fast_pack:
                     self._get_engine(
-                        inter, qa, swiglu_limit, False, False, False, True, fast_pack=True
+                        inter,
+                        qa,
+                        swiglu_limit,
+                        False,
+                        False,
+                        False,
+                        True,
+                        fast_pack=True,
                     )
                     if self.xpre:
                         self._get_engine(
-                            inter, qa, swiglu_limit, False, False, False, True, fast_pack=True, xpre=True
+                            inter,
+                            qa,
+                            swiglu_limit,
+                            False,
+                            False,
+                            False,
+                            True,
+                            fast_pack=True,
+                            xpre=True,
                         )
         # Routing + fused_route=True engines (for M <= fused_route_max_m), one per q_acc the
         # fused range can pick (TP4: q_acc 1 for M <= 6, 2 above; TP8: 1 for M <= 8).
@@ -517,7 +536,15 @@ class MegaMoeFlashRuntime:
                     cstr,
                 )
                 eng = self._get_engine(
-                    inter, qa, swiglu_limit, False, False, False, fq, fast_pack=fp, xpre=xp
+                    inter,
+                    qa,
+                    swiglu_limit,
+                    False,
+                    False,
+                    False,
+                    fq,
+                    fast_pack=fp,
+                    xpre=xp,
                 )
                 id_ptr = Int64(self.ids_buf.data_ptr())
                 wt_ptr = Int64(self.wts_buf.data_ptr())

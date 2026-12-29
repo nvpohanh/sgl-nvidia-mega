@@ -610,7 +610,11 @@ def test_gemm_tgv_hook_inert_when_inactive_and_active_when_enabled():
 def test_fused_route_max_m_env_defaults_parses_and_clamps(monkeypatch):
     env = moe_constants.MOE_FLASH_FUSED_ROUTE_MAX_M_ENV
     monkeypatch.delenv(env, raising=False)
-    assert moe_runtime.fused_route_max_m() == moe_constants.MOE_FLASH_FUSED_ROUTE_MAX_M == 4
+    assert (
+        moe_runtime.fused_route_max_m()
+        == moe_constants.MOE_FLASH_FUSED_ROUTE_MAX_M
+        == 4
+    )
     monkeypatch.setenv(env, "6")
     assert moe_runtime.fused_route_max_m() == 6
     monkeypatch.setenv(env, "99")
@@ -661,7 +665,9 @@ def test_moe_engine_option_combinations_are_checked():
         Nvfp4MoeSmallM_Flash(inter=256, fuse_quant=True, xpre=True)
     with pytest.raises(ValueError):
         Nvfp4MoeSmallM_Flash(inter=256, depth=4)
-    eng = Nvfp4MoeSmallM_Flash(inter=256, fuse_quant=True, fast_pack=True, depth=3, xpre=True)
+    eng = Nvfp4MoeSmallM_Flash(
+        inter=256, fuse_quant=True, fast_pack=True, depth=3, xpre=True
+    )
     assert eng.knobs()["xpre"] and eng.knobs()["depth"] == 3
 
 

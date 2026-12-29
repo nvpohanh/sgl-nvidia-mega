@@ -717,4 +717,8 @@ def ld_shared_v4_u32(addr):
 
 @ptx_op()
 def st_shared_v2(addr, a, b):
-    return "st.shared.v2.u32 [$0], {$1, $2};", "r,r,r", (Int32(addr), Uint32(a), Uint32(b))
+    return (
+        "st.shared.v2.u32 [$0], {$1, $2};",
+        "r,r,r",
+        (Int32(addr), Uint32(a), Uint32(b)),
+    )
