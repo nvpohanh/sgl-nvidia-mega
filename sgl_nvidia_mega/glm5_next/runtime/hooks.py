@@ -125,7 +125,10 @@ SGLANG_READS = {
         "router_logits",
         "format",
     ),
-    "srt/model_executor/forward_context.py": ("get_attn_backend",),
+    "srt/model_executor/forward_context.py": (
+        "get_attn_backend",
+        "has_forward_context",
+    ),
     "srt/model_executor/forward_batch_info.py": (
         "forward_mode",
         "ragged_verify_layout",
@@ -514,25 +517,21 @@ def _fused_router_route_ok(moe_module: Any, hidden_states: torch.Tensor) -> bool
     rt = get_mega_moe_flash_runtime()
     if rt is None or getattr(rt, "router_fused", None) is None:
         return False
-    try:
-        import sglang.srt.layers.moe.topk as _T
+    import sglang.srt.layers.moe.topk as _T
 
-        topk = moe_module.topk
-        if topk.topk_config.output_format != _T.TopKOutputFormat.BYPASSED:
-            return False
-        _, info = topk._resolve_routing_inputs(None, None)
-        if info is not None and (
-            _T.is_expert_remapping_enabled()
-            or info.ep_dispatch_algorithm in ("fake", "lp")
-        ):
-            return False
-        if int(hidden_states.shape[0]) <= rt.fused_route_max_m:
-            return False
-        return rt.router_fused_serves(
-            moe_module.gate, hidden_states, get_routing_bias(moe_module)
-        )
-    except Exception:  # noqa: BLE001
+    topk = moe_module.topk
+    if topk.topk_config.output_format != _T.TopKOutputFormat.BYPASSED:
         return False
+    _, info = topk._resolve_routing_inputs(None, None)
+    if info is not None and (
+        _T.is_expert_remapping_enabled() or info.ep_dispatch_algorithm in ("fake", "lp")
+    ):
+        return False
+    if int(hidden_states.shape[0]) <= rt.fused_route_max_m:
+        return False
+    return rt.router_fused_serves(
+        moe_module.gate, hidden_states, get_routing_bias(moe_module)
+    )
 
 
 def _launch_mega_moe_fp32(
@@ -1579,15 +1578,14 @@ def _kda_persist_check(
 def _kda_linear_backend(forward_batch: Any):
     """The KDA (linear-attention) backend this forward dispatches to: RadixLinearAttention calls
     forward_context.get_attn_backend(), which can differ from forward_batch.attn_backend."""
-    backend = None
-    try:
-        from sglang.srt.model_executor.forward_context import get_attn_backend
+    from sglang.srt.model_executor.forward_context import (
+        get_attn_backend,
+        has_forward_context,
+    )
 
-        backend = get_attn_backend()
-    except Exception:  # noqa: BLE001
-        backend = None
+    backend = get_attn_backend() if has_forward_context() else None
     if backend is None:
-        backend = getattr(forward_batch, "attn_backend", None)
+        backend = forward_batch.attn_backend
     return getattr(backend, "linear_attn_backend", backend)
 
 

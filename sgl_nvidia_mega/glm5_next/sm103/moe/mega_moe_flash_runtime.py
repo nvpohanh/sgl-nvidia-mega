@@ -34,7 +34,11 @@ SGLANG_READS = {
         "quantize_hidden_states_fp4",
     ),
     "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
-    "srt/runtime_context.py": ("get_exec",),
+    "srt/runtime_context.py": (
+        "get_context",
+        "get_exec",
+        "is_config_namespace_published",
+    ),
     "srt/layers/moe/topk.py": (
         "TopKOutputFormat",
         "BYPASSED",
@@ -477,13 +481,13 @@ class MegaMoeFlashRuntime:
 
         why = ""
         fused = None
-        try:
-            from sglang.srt.runtime_context import get_exec
+        from sglang.srt.runtime_context import get_context, get_exec
 
-            if get_exec().deterministic.enable_deterministic_inference:
-                why = "deterministic inference"
-        except Exception:  # noqa: BLE001
-            pass
+        if (
+            get_context().is_config_namespace_published("exec")
+            and get_exec().deterministic.enable_deterministic_inference
+        ):
+            why = "deterministic inference"
         if not why:
             min_m = stock_min_m()
             if min_m is None:

@@ -40,7 +40,12 @@ import torch
 
 # What this module reads from SGLang, checked by test/unit/test_contract.py.
 SGLANG_READS = {
-    "srt/runtime_context.py": ("get_spec",),
+    "srt/runtime_context.py": (
+        "get_context",
+        "get_spec",
+        "is_config_namespace_published",
+    ),
+    "srt/arg_groups/fields/spec.py": ("speculative_num_draft_tokens",),
 }
 
 logger = logging.getLogger(__name__)
@@ -1784,12 +1789,10 @@ def build_for_layer(linear_attn_module, router) -> Optional[KdaPersistLayer]:
 
 def served_draft_tokens() -> tuple:
     """The verify widths to build before capture: the server's draft-token count when known, else 5 and 6."""
-    try:
-        from sglang.srt.runtime_context import get_spec
+    from sglang.srt.runtime_context import get_context, get_spec
 
-        n = int(getattr(get_spec(), "speculative_num_draft_tokens", 0) or 0)
+    if get_context().is_config_namespace_published("spec"):
+        n = int(get_spec().speculative_num_draft_tokens or 0)
         if n in SUPPORTED_TOKENS:
             return (n,)
-    except Exception:  # noqa: BLE001
-        pass
     return SUPPORTED_TOKENS
