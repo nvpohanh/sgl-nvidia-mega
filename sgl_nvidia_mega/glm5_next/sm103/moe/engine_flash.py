@@ -188,6 +188,8 @@ class Nvfp4MoeSmallM_Flash:
         fast_pack: bool = False,
         depth: int = 0,
         xpre: bool = False,
+        smem_expert_scales: bool = False,
+        skip_exit_cluster_barrier: bool = False,
     ):
         if inter % 64 != 0 or inter <= 0:
             raise ValueError(f"inter must be positive multiple of 64, got {inter}")
@@ -225,6 +227,14 @@ class Nvfp4MoeSmallM_Flash:
                 "xpre requires fuse_quant and fast_pack on a pre-routed engine"
             )
         self.xpre = bool(xpre)
+        # smem_expert_scales: the epilogue reads each unit's g1 / gs2 / g2 from a per-CTA SMEM table
+        # filled once after pack (the same FP32 values), instead of three dependent L2 loads on every
+        # unit's critical chain.
+        # skip_exit_cluster_barrier: no trailing cluster barrier before exit. Every DSMEM write and
+        # remote mbarrier arrive aimed at a CTA is awaited by that CTA's own PRECV / PFREE waits before
+        # its epilogue ends, so no DSMEM access can follow a peer's exit.
+        self.smem_expert_scales = bool(smem_expert_scales)
+        self.skip_exit_cluster_barrier = bool(skip_exit_cluster_barrier)
         self.fast_pack = bool(fast_pack)
         if depth not in (0, 2, 3):
             raise ValueError(f"depth must be 0, 2 or 3, got {depth}")
@@ -234,6 +244,10 @@ class Nvfp4MoeSmallM_Flash:
             self.fp_em = off + FP_EM_B
             self.fp_rm = off + FP_RM_B
             self.smem_bytes = off + FP_BYTES
+        if self.smem_expert_scales:
+            off = ((self.smem_bytes + 127) // 128) * 128
+            self.scales_off = off
+            self.smem_bytes = off + MAX_TILES * 12
 
     def knobs(self) -> dict:
         return {
@@ -248,6 +262,8 @@ class Nvfp4MoeSmallM_Flash:
             "fast_pack": self.fast_pack,
             "depth": self.depth,
             "xpre": self.xpre,
+            "smem_expert_scales": self.smem_expert_scales,
+            "skip_exit_cluster_barrier": self.skip_exit_cluster_barrier,
         }
 
     @cute.jit
@@ -996,6 +1012,17 @@ class Nvfp4MoeSmallM_Flash:
                 per_q = Int32(2)
             nex = nex + per_q * self.q_acc
 
+        if cutlass.const_expr(self.smem_expert_scales):
+            # (g1, gs2, g2) of this CTA's units, one L2 round trip for all of them
+            P.trap_if(Int32(nunits > MAX_TILES))
+            for kq in cutlass.range(et, nunits, 128, unroll=1):
+                tq, _, _, _ = self.unit_tile_q(cl, nclusters, kq)
+                eq = P.ld_shared_s32(base + OFF_TILE_E + tq * 4)
+                tb = base + self.scales_off + kq * 12
+                P.st_shared_f32(tb, P.ld_cg_f32(g1a + Int64(eq) * 4))
+                P.st_shared_f32(tb + 4, P.ld_cg_f32(gs2 + Int64(eq) * 4))
+                P.st_shared_f32(tb + 8, P.ld_cg_f32(g2a + Int64(eq) * 4))
+            cute.arch.barrier(barrier_id=7, number_of_threads=128)
         ex = Int32(0)
         for k in cutlass.range(nunits + LOOKAHEAD, unroll=1):
             if k < nunits:
@@ -1030,8 +1057,12 @@ class Nvfp4MoeSmallM_Flash:
                 if lane == 0:
                     P.mbarrier_arrive(misc + B_ACC1_EMPTY + 8 * b)
 
-                g1 = P.ld_cg_f32(g1a + Int64(ek) * 4)
-                gs2_e = P.ld_cg_f32(gs2 + Int64(ek) * 4)
+                if cutlass.const_expr(self.smem_expert_scales):
+                    g1 = P.ld_shared_f32(base + self.scales_off + k * 12)
+                    gs2_e = P.ld_shared_f32(base + self.scales_off + k * 12 + 4)
+                else:
+                    g1 = P.ld_cg_f32(g1a + Int64(ek) * 4)
+                    gs2_e = P.ld_cg_f32(gs2 + Int64(ek) * 4)
                 for gi in cutlass.range(ng, unroll=1):
                     v0, v1, v2, v3 = va
                     if gi != 0:
@@ -1111,7 +1142,10 @@ class Nvfp4MoeSmallM_Flash:
                         acc2 = lane_base + T_ACC2_B
                     ti, _, _, _ = self.unit_tile_q(cl, nclusters, i)
                     ei = P.ld_shared_s32(base + OFF_TILE_E + ti * 4)
-                    g2 = P.ld_cg_f32(g2a + Int64(ei) * 4)
+                    if cutlass.const_expr(self.smem_expert_scales):
+                        g2 = P.ld_shared_f32(base + self.scales_off + i * 12 + 8)
+                    else:
+                        g2 = P.ld_cg_f32(g2a + Int64(ei) * 4)
                     t4 = P.ld_shared_s32(base + OFF_TILE_TOK + (ti * 8 + 4) * 4)
                     ng = Int32(1)
                     if t4 >= 0:
@@ -1384,8 +1418,9 @@ class Nvfp4MoeSmallM_Flash:
         P.tc_fence_after()
         if warp == 1:
             P.tmem_free(tm, 512)
-        cute.arch.cluster_arrive(aligned=True)
-        cute.arch.cluster_wait()
+        if cutlass.const_expr(not self.skip_exit_cluster_barrier):
+            cute.arch.cluster_arrive(aligned=True)
+            cute.arch.cluster_wait()
 
 
 class Fp32ZeroToBf16:

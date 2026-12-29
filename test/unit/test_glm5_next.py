@@ -669,6 +669,16 @@ def test_moe_engine_option_combinations_are_checked():
         inter=256, fuse_quant=True, fast_pack=True, depth=3, xpre=True
     )
     assert eng.knobs()["xpre"] and eng.knobs()["depth"] == 3
+    base = Nvfp4MoeSmallM_Flash(inter=256)
+    scales = Nvfp4MoeSmallM_Flash(
+        inter=256, smem_expert_scales=True, skip_exit_cluster_barrier=True
+    )
+    # one (g1, gs2, g2) FP32 triple per unit, at most MAX_TILES units per CTA
+    assert scales.smem_bytes >= base.smem_bytes + 256 * 12
+    assert (
+        scales.knobs()["smem_expert_scales"]
+        and scales.knobs()["skip_exit_cluster_barrier"]
+    )
 
 
 def test_router_fused_env_defaults_off_and_max_m_clamps(monkeypatch):
