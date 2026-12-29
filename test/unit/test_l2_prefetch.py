@@ -27,7 +27,9 @@ def test_strided_ranges_cover_a_uniform_fraction_of_every_span():
 
 def test_strided_ranges_fall_back_to_whole_spans_when_the_budget_covers_them():
     spans = [(1 << 20, 1 << 20)]
-    assert pf.strided_ranges(spans, 8 << 20) == pf.head_ranges(spans, (1 << 20) + pf.LINE)
+    assert pf.strided_ranges(spans, 8 << 20) == pf.head_ranges(
+        spans, (1 << 20) + pf.LINE
+    )
     assert pf.strided_ranges(spans, 0) == []
 
 

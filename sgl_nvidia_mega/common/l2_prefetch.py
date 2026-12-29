@@ -103,7 +103,12 @@ def _span(t: torch.Tensor) -> tuple[int, int]:
 def unique_spans(tensors: Iterable[Optional[torch.Tensor]]) -> List[tuple[int, int]]:
     out, seen = [], set()
     for t in tensors:
-        if t is None or not isinstance(t, torch.Tensor) or not t.is_cuda or t.numel() == 0:
+        if (
+            t is None
+            or not isinstance(t, torch.Tensor)
+            or not t.is_cuda
+            or t.numel() == 0
+        ):
             continue
         ptr, nb = _span(t)
         if ptr in seen:
@@ -129,7 +134,9 @@ def head_ranges(spans: Sequence[tuple[int, int]], budget: int) -> List[Range]:
     return out
 
 
-def strided_ranges(spans: Sequence[tuple[int, int]], budget: int, period: int = 4096) -> List[Range]:
+def strided_ranges(
+    spans: Sequence[tuple[int, int]], budget: int, period: int = 4096
+) -> List[Range]:
     """A uniform fraction min(1, budget/total) of every ``period`` bytes of every span."""
     total = sum(nb for _, nb in spans)
     if total <= 0 or budget < LINE:
@@ -162,7 +169,9 @@ def _kernel(device_index: int):
     with torch.cuda.device(device):
         torch.zeros(1, device=device)  # make the primary context current
         major, minor = torch.cuda.get_device_capability(device)
-        cubin = jit.compile_source(SOURCE, "l2_prefetch_ranges", f"sm_{major}{minor}a", ("-std=c++17",))
+        cubin = jit.compile_source(
+            SOURCE, "l2_prefetch_ranges", f"sm_{major}{minor}a", ("-std=c++17",)
+        )
         return jit.load(cubin, "l2_prefetch_ranges", (THREADS, 1, 1), 0)
 
 
@@ -170,7 +179,9 @@ def precompile(device_index: Optional[int] = None) -> None:
     _kernel(torch.cuda.current_device() if device_index is None else device_index)
 
 
-def _launch_group(kernel, group: Sequence[Range], stream: int, use_bulk: bool, max_ctas: int) -> None:
+def _launch_group(
+    kernel, group: Sequence[Range], stream: int, use_bulk: bool, max_ctas: int
+) -> None:
     from sgl_nvidia_mega.common import jit
 
     cu = jit.driver()
@@ -178,30 +189,61 @@ def _launch_group(kernel, group: Sequence[Range], stream: int, use_bulk: bool, m
     flat = []
     for r in list(group) + [Range(0, 0, 0, 0)] * (MAX_RANGES_PER_LAUNCH - len(group)):
         if r.nbytes:
-            nseg += -(-r.nbytes // r.period) * (1 if use_bulk else max(1, r.seg // LINE))
-        flat += [ctypes.c_uint64(r.base), ctypes.c_uint64(r.nbytes), ctypes.c_uint64(r.period),
-                 ctypes.c_uint64(r.seg)]
+            nseg += -(-r.nbytes // r.period) * (
+                1 if use_bulk else max(1, r.seg // LINE)
+            )
+        flat += [
+            ctypes.c_uint64(r.base),
+            ctypes.c_uint64(r.nbytes),
+            ctypes.c_uint64(r.period),
+            ctypes.c_uint64(r.seg),
+        ]
     flat.append(ctypes.c_int(1 if use_bulk else 0))
     grid = max(1, min(max_ctas, -(-nseg // (THREADS * 4))))
     addresses = [ctypes.addressof(a) for a in flat]
     params = (ctypes.c_void_p * len(addresses))(*addresses)
     jit.check(
-        cu.cuLaunchKernel(kernel.function, grid, 1, 1, THREADS, 1, 1, 0, cu.CUstream(stream),
-                          ctypes.addressof(params), 0),
+        cu.cuLaunchKernel(
+            kernel.function,
+            grid,
+            1,
+            1,
+            THREADS,
+            1,
+            1,
+            0,
+            cu.CUstream(stream),
+            ctypes.addressof(params),
+            0,
+        ),
         "cuLaunchKernel(l2_prefetch_ranges)",
     )
 
 
-def prefetch(ranges: Sequence[Range], stream: Optional[torch.cuda.Stream] = None,
-             use_bulk: bool = True, max_ctas: int = 16) -> None:
+def prefetch(
+    ranges: Sequence[Range],
+    stream: Optional[torch.cuda.Stream] = None,
+    use_bulk: bool = True,
+    max_ctas: int = 16,
+) -> None:
     """Launch the prefetch of ``ranges`` on ``stream`` (default: current). Graph-capturable."""
     ranges = [r for r in ranges if r.nbytes > 0 and r.seg > 0]
     if not ranges:
         return
     stream = stream if stream is not None else torch.cuda.current_stream()
-    kernel = _kernel(stream.device.index if stream.device.index is not None else torch.cuda.current_device())
+    kernel = _kernel(
+        stream.device.index
+        if stream.device.index is not None
+        else torch.cuda.current_device()
+    )
     for i in range(0, len(ranges), MAX_RANGES_PER_LAUNCH):
-        _launch_group(kernel, ranges[i:i + MAX_RANGES_PER_LAUNCH], stream.cuda_stream, use_bulk, max_ctas)
+        _launch_group(
+            kernel,
+            ranges[i : i + MAX_RANGES_PER_LAUNCH],
+            stream.cuda_stream,
+            use_bulk,
+            max_ctas,
+        )
 
 
 # ---------------------------------------------------------------------------------------------
@@ -321,7 +363,9 @@ def _fast_kernel(device_index: int):
     with torch.cuda.device(device):
         torch.zeros(1, device=device)
         major, minor = torch.cuda.get_device_capability(device)
-        cubin = jit.compile_source(FAST_SOURCE, "l2_stream_ranges", f"sm_{major}{minor}a", ("-std=c++17",))
+        cubin = jit.compile_source(
+            FAST_SOURCE, "l2_stream_ranges", f"sm_{major}{minor}a", ("-std=c++17",)
+        )
         return jit.load(cubin, "l2_stream_ranges", (FAST_THREADS, 1, 1), 0)
 
 
@@ -333,32 +377,60 @@ class FastPlan:
     """Device-resident range table for ``l2_stream_ranges`` (build eagerly, outside capture)."""
 
     def __init__(self, ranges: Sequence[Range], device: torch.device):
-        rows = [[int(r.base), int(r.nbytes), int(r.period), int(r.seg)] for r in ranges
-                if r.nbytes > 0 and r.seg > 0]
+        rows = [
+            [int(r.base), int(r.nbytes), int(r.period), int(r.seg)]
+            for r in ranges
+            if r.nbytes > 0 and r.seg > 0
+        ]
         self.n = len(rows)
         self.nbytes = ranges_bytes(ranges)
-        self.table = torch.tensor(rows if rows else [[0, 0, 0, 0]], dtype=torch.int64, device=device)
+        self.table = torch.tensor(
+            rows if rows else [[0, 0, 0, 0]], dtype=torch.int64, device=device
+        )
 
 
-def fast_prefetch(plan: FastPlan, stream: Optional[torch.cuda.Stream] = None, mode: str = "ld",
-                  ctas: int = 0) -> None:
+def fast_prefetch(
+    plan: FastPlan,
+    stream: Optional[torch.cuda.Stream] = None,
+    mode: str = "ld",
+    ctas: int = 0,
+) -> None:
     """Launch the many-CTA prefetch of ``plan`` on ``stream`` (no PDL). Graph-capturable."""
     if plan.n == 0:
         return
     from sgl_nvidia_mega.common import jit
 
     stream = stream if stream is not None else torch.cuda.current_stream()
-    dev = stream.device.index if stream.device.index is not None else torch.cuda.current_device()
+    dev = (
+        stream.device.index
+        if stream.device.index is not None
+        else torch.cuda.current_device()
+    )
     kernel = _fast_kernel(dev)
     if ctas <= 0:
         ctas = torch.cuda.get_device_properties(dev).multi_processor_count
     cu = jit.driver()
-    args = [ctypes.c_uint64(plan.table.data_ptr()), ctypes.c_int(plan.n),
-            ctypes.c_int(FAST_MODES[mode]), ctypes.c_uint64(0)]
+    args = [
+        ctypes.c_uint64(plan.table.data_ptr()),
+        ctypes.c_int(plan.n),
+        ctypes.c_int(FAST_MODES[mode]),
+        ctypes.c_uint64(0),
+    ]
     params = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
     jit.check(
-        cu.cuLaunchKernel(kernel.function, int(ctas), 1, 1, FAST_THREADS, 1, 1, 0,
-                          cu.CUstream(stream.cuda_stream), ctypes.addressof(params), 0),
+        cu.cuLaunchKernel(
+            kernel.function,
+            int(ctas),
+            1,
+            1,
+            FAST_THREADS,
+            1,
+            1,
+            0,
+            cu.CUstream(stream.cuda_stream),
+            ctypes.addressof(params),
+            0,
+        ),
         "cuLaunchKernel(l2_stream_ranges)",
     )
 
@@ -372,8 +444,14 @@ class SideStreamPrefetcher:
     stream (call it before a CUDA-graph capture ends, e.g. at the end of every decoder layer;
     by then the prefetch kernels have long retired, so the join costs no time)."""
 
-    def __init__(self, device: torch.device, use_bulk: bool = True, max_ctas: int = 16,
-                 issuer: str = "legacy", fast_ctas: int = 0):
+    def __init__(
+        self,
+        device: torch.device,
+        use_bulk: bool = True,
+        max_ctas: int = 16,
+        issuer: str = "legacy",
+        fast_ctas: int = 0,
+    ):
         self.stream = torch.cuda.Stream(device=device)
         self.use_bulk = use_bulk
         self.max_ctas = max_ctas

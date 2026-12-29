@@ -267,15 +267,21 @@ def _pf_config() -> Optional[dict[str, Any]]:
     points = os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_POINTS", "attn")
     cfg = {
         "budget": l2_prefetch.env_mb("SGLANG_NVIDIA_MEGA_L2_PREFETCH_MB", 26),
-        "mode": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_MODE", "strided").strip(),
+        "mode": os.environ.get(
+            "SGLANG_NVIDIA_MEGA_L2_PREFETCH_MODE", "strided"
+        ).strip(),
         "points": frozenset(p.strip() for p in points.split(",") if p.strip()),
         "max_m": int(os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_MAX_M", "16")),
-        "bulk": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_BULK", "1").strip() != "0",
-        "issuer": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER", "pl2").strip() or "pl2",
+        "bulk": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_BULK", "1").strip()
+        != "0",
+        "issuer": os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER", "pl2").strip()
+        or "pl2",
         "ctas": int(os.environ.get("SGLANG_NVIDIA_MEGA_L2_PREFETCH_CTAS", "0") or 0),
     }
     if cfg["issuer"] != "legacy" and cfg["issuer"] not in l2_prefetch.FAST_MODES:
-        raise ValueError(f"unknown SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER={cfg['issuer']!r}")
+        raise ValueError(
+            f"unknown SGLANG_NVIDIA_MEGA_L2_PREFETCH_ISSUER={cfg['issuer']!r}"
+        )
     _PF_STATE["cfg"] = cfg
     if _is_rank0():
         logger.info("NVIDIA megakernel: GLM-5.3-Flash L2 weight prefetch on: %s", cfg)
@@ -288,7 +294,9 @@ def _pf_prefetcher(device: torch.device) -> Optional[Any]:
     if pf is not None:
         return pf
     if torch.cuda.is_current_stream_capturing():
-        return None  # first use must be eager (warm-up forwards run before every capture)
+        return (
+            None  # first use must be eager (warm-up forwards run before every capture)
+        )
     from sgl_nvidia_mega.common import l2_prefetch
 
     cfg = _pf_config()
@@ -308,7 +316,13 @@ def _pf_params(module: Any, recurse: bool = False) -> list:
     if module is None:
         return []
     out = [p for p in module.parameters(recurse=recurse)]
-    return [t for t in out if isinstance(t, torch.Tensor) and t.is_cuda and t.numel() * t.element_size() >= (64 << 10)]
+    return [
+        t
+        for t in out
+        if isinstance(t, torch.Tensor)
+        and t.is_cuda
+        and t.numel() * t.element_size() >= (64 << 10)
+    ]
 
 
 def _pf_layer_weights(layer: Any, point: str) -> list:
@@ -325,7 +339,12 @@ def _pf_layer_weights(layer: Any, point: str) -> list:
                 )
             return tensors
         tensors = []
-        for name in ("fused_qkv_a_proj_with_mqa", "q_a_proj", "kv_a_proj_with_mqa", "q_b_proj"):
+        for name in (
+            "fused_qkv_a_proj_with_mqa",
+            "q_a_proj",
+            "kv_a_proj_with_mqa",
+            "q_b_proj",
+        ):
             tensors += _pf_params(getattr(attn, name, None))
         tensors += _pf_params(getattr(attn, "indexer", None), recurse=True)
         for name in ("w_kc", "w_vc"):
@@ -342,7 +361,9 @@ def _pf_layer_weights(layer: Any, point: str) -> list:
             tensors += _pf_params(getattr(shared, "gate_up_proj", None))
             tensors += _pf_params(getattr(shared, "down_proj", None))
             return tensors
-        return _pf_params(getattr(mlp, "gate_up_proj", None)) + _pf_params(getattr(mlp, "down_proj", None))
+        return _pf_params(getattr(mlp, "gate_up_proj", None)) + _pf_params(
+            getattr(mlp, "down_proj", None)
+        )
     if point == "oproj":
         return _pf_params(getattr(layer, "o_proj", None))
     return []
@@ -350,7 +371,12 @@ def _pf_layer_weights(layer: Any, point: str) -> list:
 
 def _pf_issue(module: Any, point: str, num_rows: int) -> None:
     cfg = _pf_config()
-    if cfg is None or point not in cfg["points"] or num_rows > cfg["max_m"] or num_rows <= 0:
+    if (
+        cfg is None
+        or point not in cfg["points"]
+        or num_rows > cfg["max_m"]
+        or num_rows <= 0
+    ):
         return
     key = (id(module), point)
     ranges = _PF_PLANS.get(key)
@@ -368,7 +394,9 @@ def _pf_issue(module: Any, point: str, num_rows: int) -> None:
         else:
             ranges = l2_prefetch.strided_ranges(spans, cfg["budget"])
         if cfg["issuer"] != "legacy":
-            ranges = l2_prefetch.FastPlan(ranges, torch.device("cuda", torch.cuda.current_device()))
+            ranges = l2_prefetch.FastPlan(
+                ranges, torch.device("cuda", torch.cuda.current_device())
+            )
             if ranges.n == 0:
                 ranges = []
         _PF_PLANS[key] = ranges
