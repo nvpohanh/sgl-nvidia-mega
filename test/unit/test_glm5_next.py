@@ -882,6 +882,7 @@ def test_decoder_layer_handback_reasons_materialize_deferred_and_log_once(
     stream = SimpleNamespace(residual=torch.zeros((4, 8)))
     cleared = []
     prev_mhc = SimpleNamespace(
+        h_res=None,
         apply_post=lambda completed, res: completed + res,
         clear_coefficients=lambda: cleared.append(True),
     )
@@ -900,6 +901,7 @@ def test_decoder_layer_handback_reasons_materialize_deferred_and_log_once(
         else SimpleNamespace(
             max_m=32,
             supports_m=lambda m: reason_case != "m_out_of_range" and m <= 32,
+            finalize_comb=lambda comb: comb,
         )
     )
     fake_comm_mod = SimpleNamespace(tensor_model_parallel_all_reduce=lambda x: x + 1)

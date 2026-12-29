@@ -550,6 +550,10 @@ def _materialize_deferred_ffn(stream: Any, prev_mhc_state: Any, owed: Any) -> No
     else:
         partial = owed.partial if hasattr(owed, "partial") else owed
         completed = tensor_model_parallel_all_reduce(partial)
+    rt = get_oneshot_ar_mhc_runtime()
+    if rt is not None:
+        # Deferred Sinkhorn: the boundary kernel may have left raw comb logits.
+        prev_mhc_state.h_res = rt.finalize_comb(prev_mhc_state.h_res)
     stream.residual = prev_mhc_state.apply_post(completed, stream.residual)
     prev_mhc_state.clear_coefficients()
 
@@ -747,6 +751,8 @@ def _around_glm5_next_decoder_layer_forward(
         hc_eps=self.config.hc_eps,
         norm_eps=self.post_attention_layernorm.variance_epsilon,
         hc_post_mult=ONESHOT_AR_MHC_POST_MULT,
+        # The terminal layer's FFN boundary is finished by SGLang (hc_post on h_res): keep it final.
+        next_comb_raw_ok=not bool(self.ffn_boundary.plan.terminal),
     )
     _record_invocation("oneshot_ar_mhc")
     my_mhc_state.h_res = next_comb
