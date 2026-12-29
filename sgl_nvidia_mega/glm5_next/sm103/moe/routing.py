@@ -133,7 +133,9 @@ class MoeRouteTop8_Flash:
         if cutlass.const_expr(self.trigger_after_wait):
             for jb in cutlass.range_constexpr(PER_LANE):
                 if cutlass.const_expr(self.bias_bf16):
-                    bvs.append(P.bf16_to_f32(P.ld_nc_u16(bias + Int64(32 * jb + lane) * 2)))
+                    bvs.append(
+                        P.bf16_to_f32(P.ld_nc_u16(bias + Int64(32 * jb + lane) * 2))
+                    )
                 else:
                     bvs.append(P.ld_nc_f32(bias + Int64(32 * jb + lane) * 4))
         cute.arch.griddepcontrol_wait()
